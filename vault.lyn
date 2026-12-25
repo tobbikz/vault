@@ -5,13 +5,12 @@ i/pqc
 i/sys
 i/tui
 i/verify
-i/web
 
 /// Vault — terminal password vault, in Lyn.
 ///   lyn vault.lyn
 ///   VAULT_HOME=/tmp/vault VAULT_SMOKE=1 lyn vault.lyn
 ///   VAULT_TUI=dump lyn vault.lyn
-/// The vault file is local. Bitwarden sync is optional and never prints secrets.
+/// The vault file is local.
 
 f/c(n:S,a:L)>I/io,ffi{^ffi_call(ffi_sym(0,n),a)}
 
@@ -487,9 +486,6 @@ f/good_name(s:S)>B{
   ^true
 }
 
-f/bw_places()>L[S]{
-  ^["https://identity.bitwarden.com","https://api.bitwarden.com","https://vault.bitwarden.com"]
-}
 
 f/hex2(v:I)>S{
   d:="0123456789ABCDEF"
@@ -524,6 +520,22 @@ f/sbox()>I/io{
 
 f/isbox()>I/io{
   ^hex_mem("52096ad53036a538bf40a39e81f3d7fb7ce339829b2fff87348e4344c4dee9cb547b9432a6c2233dee4c950b42fac34e082ea16628d924b2765ba2496d8bd12572f8f66486689816d4a45ccc5d65b6926c704850fdedb9da5e154657a78d9d8490d8ab008cbcd30af7e45805b8b34506d02c1e8fca3f0f02c1afbd0301138a6b3a9111414f67dcea97f2cfcef0b4e67396ac7422e7ad3585e2f937e81c75df6e47f11a711d29c5896fb7620eaa18be1bfc563e4bc6d279209adbc0fe78cd5af41fdda8338807c731b11210592780ec5f60517fa919b54a0d2de57a9f93c99cefa0e03b4dae2af5b0c8ebbb3c83539961172b047eba77d626e169146355210c7d")
+}
+
+f/xor8(a:I,b:I)>I{
+  out:=0
+  bit:=1
+  i:=0
+  aa:=a
+  bb:=b
+  @i<8{
+    ?((aa-(aa/2)*2)!=(bb-(bb/2)*2)){out=out+bit}
+    aa=aa/2
+    bb=bb/2
+    bit=bit*2
+    i=i+1
+  }
+  ^out
 }
 
 f/xtime(v:I)>I{
@@ -792,370 +804,7 @@ f/split_once(s:S,sep:S)>L[S]{
   ^[str_slice(s,0,k),str_slice(s,k+str_len(sep),str_len(s))]
 }
 
-f/bw_open(enc:S,ek:I,mk:I)>S/io{
-  ?str_len(enc)<4{^""}
-  kind:=str_slice(enc,0,1)
-  body:=str_slice(enc,2,str_len(enc))
-  ivs:=""
-  cts:=""
-  macs:=""
-  ?kind=="2"{
-    a:=split_once(body,"|")
-    ivs=get(a,0)
-    b:=split_once(get(a,1),"|")
-    cts=get(b,0)
-    macs=get(b,1)
-  }
-  ?kind=="0"{
-    a:=split_once(body,"|")
-    ivs=get(a,0)
-    cts=get(a,1)
-  }
-  ?str_len(ivs)==0{^""}
-  iv:=b64_mem(ivs)
-  ct:=b64_mem(cts)
-  ?get(iv,1)!=16{^""}
-  ?kind=="2"{
-    raw:=ffi_mem(get(iv,1)+get(ct,1))
-    r:=c("memcpy",[raw,get(iv,0),16])
-    r=c("memcpy",[raw+16,get(ct,0),get(ct,1)])
-    mac:=hash.mac(256,mk,32,raw,16+get(ct,1))
-    want:=b64_mem(macs)
-    ok:=0
-    ?get(want,1)==32{ok=mem_same(mac,get(want,0),32)}
-    r=ffi_free(raw)
-    r=wipe(mac,32)
-    ?ok!=1{^""}
-  }
-  got:=cbc_dec(ek,get(iv,0),get(ct,0),get(ct,1))
-  ?get(got,1)<1{^""}
-  out:=text_of(get(got,0),get(got,1))
-  r:=wipe(get(got,0),get(ct,1))
-  ^out
-}
 
-f/bw_seal(plain:S,ek:I,mk:I)>S/io{
-  iv:=pqc.random(16)
-  raw:=mem_of(plain)
-  enc:=cbc_enc(ek,iv,raw,str_len(plain))
-  macin:=ffi_mem(16+get(enc,1))
-  r:=c("memcpy",[macin,iv,16])
-  r=c("memcpy",[macin+16,get(enc,0),get(enc,1)])
-  mac:=hash.mac(256,mk,32,macin,16+get(enc,1))
-  out:=str_join(["2.",hash.base64(iv,16),"|",hash.base64(get(enc,0),get(enc,1)),"|",hash.base64(mac,32)],"")
-  r=wipe(raw,str_len(plain)+1)
-  r=wipe(get(enc,0),get(enc,1))
-  r=wipe(mac,32)
-  r=ffi_free(macin)
-  r=ffi_free(iv)
-  ^out
-}
-
-f/bw_session()>V[S,path]/io,fs{^verify.below(home(),"bw-session")}
-
-f/bw_lock()>I/io,fs{
-  p:=bw_session()
-  ?file_exists(p)==true{
-    n:=str_len(read_file(p))
-    wr:=write_file(p,rep("0",n))
-    gone:=c("unlink",[p])
-  }
-  ^0
-}
-
-f/bw_token()>S/io,fs{
-  p:=bw_session()
-  ?file_exists(p)==false{^""}
-  lines:=str_split(read_file(p),"\n")
-  ?len(lines)<1{^""}
-  ^get(lines,0)
-}
-
-f/bw_ek()>I/io,fs{
-  lines:=str_split(read_file(bw_session()),"\n")
-  ?len(lines)<3{^0}
-  ^hash.from_hex(get(lines,1))
-}
-
-f/bw_mk()>I/io,fs{
-  lines:=str_split(read_file(bw_session()),"\n")
-  ?len(lines)<3{^0}
-  ^hash.from_hex(get(lines,2))
-}
-
-f/bw_fetch(method:S,url:S,heads:L[S],body:S)>L[S]/io,fs,net{
-  ^web.fetch(method,verify.web_address(bw_places(),url),heads,body,20000)
-}
-
-f/bw_login(email:S,pass:S,code:S)>S/io,fs,net{
-  mail:=str_lower(email)
-  pre:=bw_fetch("POST","https://identity.bitwarden.com/accounts/prelogin",["Content-Type: application/json"],str_join(["{\"email\":",jstr(mail),"}"],""))
-  ?get(pre,0)!="200"{^"Bitwarden prelogin failed"}
-  ?json_ok(get(pre,1))==false{^"Bitwarden prelogin failed"}
-  info:=json_parse(get(pre,1))
-  ?map_or(info,"kdf",0)!=0{^"this Bitwarden account needs Argon2"}
-  rounds:=map_or(info,"kdfIterations",600000)
-  pw:=mem_of(pass)
-  salt:=mem_of(mail)
-  master:=hash.stretch(256,pw,str_len(pass),salt,str_len(mail),rounds)
-  mph:=hash.stretch(256,master,32,pw,str_len(pass),1)
-  hashb:=hash.base64(mph,32)
-  form:=str_join(["grant_type=password&username=",urlenc(mail),"&password=",urlenc(hashb),"&scope=api%20offline_access&client_id=cli&deviceType=8&deviceIdentifier=vault-lyn&deviceName=vault"],"")
-  ?str_len(code)>0{
-    form=str_concat(form,str_concat("&twoFactorToken=",str_concat(urlenc(code),"&twoFactorProvider=0&twoFactorRemember=0")))
-  }
-  tok:=bw_fetch("POST","https://identity.bitwarden.com/connect/token",["Content-Type: application/x-www-form-urlencoded"],form)
-  ?str_find(get(tok,1),"TwoFactor")>=0{
-    r:=wipe(pw,str_len(pass)+1)
-    r=wipe(master,32)
-    r=wipe(mph,32)
-    ^"2fa"
-  }
-  ?get(tok,0)!="200"{
-    r:=wipe(pw,str_len(pass)+1)
-    r=wipe(master,32)
-    r=wipe(mph,32)
-    ^"Bitwarden login failed"
-  }
-  ?json_ok(get(tok,1))==false{^"Bitwarden login failed"}
-  ans:=json_parse(get(tok,1))
-  token:=text(ans,"access_token")
-  key:=text(ans,"Key")
-  ?str_len(key)==0{key=text(ans,"key")}
-  sek:=hkdf_expand(master,"enc")
-  smk:=hkdf_expand(master,"mac")
-  user:=bw_open(key,sek,smk)
-  ?str_len(user)==0{
-    r:=wipe(pw,str_len(pass)+1)
-    ^"Bitwarden key did not open"
-  }
-  ub:=hash.from64(user)
-  ?get(ub,1)<64{^"Bitwarden key did not open"}
-  wr:=write_file(bw_session(),str_join([token,"\n",hash.hex(get(ub,0),32),"\n",hash.hex(get(ub,0)+32,32),"\n"],""))
-  ch:=c("chmod",[bw_session(),384])
-  r:=wipe(pw,str_len(pass)+1)
-  r=wipe(master,32)
-  r=wipe(mph,32)
-  r=wipe(sek,32)
-  r=wipe(smk,32)
-  ^"ok"
-}
-
-f/folder_name(folders:Json,id:S,ek:I,mk:I)>S/io{
-  ?str_len(id)==0{^""}
-  i:=0
-  @i<len(folders){
-    ?text(get(folders,i),"id")==id{^bw_open(text(get(folders,i),"name"),ek,mk)}
-    ?text(get(folders,i),"Id")==id{^bw_open(text(get(folders,i),"Name"),ek,mk)}
-    i=i+1
-  }
-  ^""
-}
-
-f/bw_sync()>B/io,fs,net{
-  token:=bw_token()
-  ?str_len(token)==0{^false}
-  ans:=bw_fetch("GET","https://api.bitwarden.com/sync?excludeDomains=true",[str_concat("Authorization: Bearer ",token)],"")
-  ?get(ans,0)!="200"{^false}
-  ?json_ok(get(ans,1))==false{^false}
-  body:=json_parse(get(ans,1))
-  ciphers:=map_or(body,"ciphers",map_or(body,"Ciphers",json_parse("[]")))
-  folders:=map_or(body,"folders",map_or(body,"Folders",json_parse("[]")))
-  ek:=bw_ek()
-  mk:=bw_mk()
-  mkd:=sys.mkdirs(bw_cache())
-  list:="["
-  i:=0
-  first:=1
-  @i<len(ciphers){
-    one:=get(ciphers,i)
-    id:=text(one,"id")
-    ?str_len(id)==0{id=text(one,"Id")}
-    name:=bw_open(text(one,"name"),ek,mk)
-    ?str_len(name)==0{name=bw_open(text(one,"Name"),ek,mk)}
-    notes:=bw_open(text(one,"notes"),ek,mk)
-    folder:=folder_name(folders,text(one,"folderId"),ek,mk)
-    login:=map_or(one,"login",map_or(one,"Login",json_parse("{}")))
-    user:=bw_open(text(login,"username"),ek,mk)
-    pass:=bw_open(text(login,"password"),ek,mk)
-    totp:=bw_open(text(login,"totp"),ek,mk)
-    uris:=map_or(login,"uris",json_parse("[]"))
-    uri:=""
-    ?len(uris)>0{uri=bw_open(text(get(uris,0),"uri"),ek,mk)}
-    kindn:=map_or(one,"type",1)
-    kind:="login"
-    ?kindn==2{kind="note"}
-    ?kindn==3{kind="card"}
-    ?kindn==4{kind="identity"}
-    ?kindn==5{kind="ssh"}
-    data:=str_join(["{\"username\":",jstr(user),",\"password\":",jstr(pass),",\"totp\":",jstr(totp),",\"uris\":[{\"uri\":",jstr(uri),"}]}}"],"")
-    ?kind=="card"{
-      card:=map_or(one,"card",json_parse("{}"))
-      data=str_join(["{\"cardholder_name\":",jstr(bw_open(text(card,"cardholderName"),ek,mk)),",\"number\":",jstr(bw_open(text(card,"number"),ek,mk)),"}"],"")
-    }
-    ?kind=="identity"{
-      ident:=map_or(one,"identity",json_parse("{}"))
-      data=str_join(["{\"email\":",jstr(bw_open(text(ident,"email"),ek,mk)),",\"username\":",jstr(bw_open(text(ident,"username"),ek,mk)),",\"ssn\":",jstr(bw_open(text(ident,"ssn"),ek,mk)),"}"],"")
-    }
-    ?kind=="ssh"{
-      ssh:=map_or(one,"sshKey",json_parse("{}"))
-      data=str_join(["{\"private_key\":",jstr(bw_open(text(ssh,"privateKey"),ek,mk)),",\"fingerprint\":",jstr(bw_open(text(ssh,"fingerprint"),ek,mk)),"}"],"")
-    }
-    packed:=str_join(["{\"name\":",jstr(name),",\"notes\":",jstr(notes),",\"folder\":",jstr(folder),",\"data\":",data,"}"],"")
-    wr:=write_file(verify.below(bw_cache(),str_concat(id,".json")),packed)
-    ?first==0{list=str_concat(list,",")}
-    list=str_concat(list,str_join(["{\"id\":",jstr(id),",\"name\":",jstr(name),",\"user\":",jstr(user),",\"folder\":",jstr(folder),"}"],""))
-    first=0
-    i=i+1
-  }
-  list=str_concat(list,"]")
-  wr2:=write_file(verify.below(bw_cache(),"list.json"),list)
-  ^true
-}
-
-f/bw_add(d:Json)>B/io,fs,net{
-  token:=bw_token()
-  ?str_len(token)==0{^false}
-  ek:=bw_ek()
-  mk:=bw_mk()
-  body:=str_join(["{\"type\":1,\"name\":",jstr(bw_seal(text(d,"name"),ek,mk)),",\"notes\":",jstr(bw_seal(text(d,"note"),ek,mk)),",\"login\":{\"username\":",jstr(bw_seal(text(d,"user"),ek,mk)),",\"password\":",jstr(bw_seal(text(d,"pass"),ek,mk)),",\"uris\":[{\"uri\":",jstr(bw_seal(text(d,"url"),ek,mk)),",\"match\":null}]}}"],"")
-  ans:=bw_fetch("POST","https://api.bitwarden.com/ciphers",[str_concat("Authorization: Bearer ",token),"Content-Type: application/json"],body)
-  ^get(ans,0)=="200"
-}
-
-f/xor8(a:I,b:I)>I{
-  out:=0
-  bit:=1
-  i:=0
-  aa:=a
-  bb:=b
-  @i<8{
-    ?((aa-(aa/2)*2)!=(bb-(bb/2)*2)){out=out+bit}
-    aa=aa/2
-    bb=bb/2
-    bit=bit*2
-    i=i+1
-  }
-  ^out
-}
-
-f/bw_fix()>S/io{
-  fix:=env_or("VAULT_BW_FIXTURE","CLAVE_RBW_FIXTURE")
-  ^fix
-}
-
-f/rbw_ready()>B/io,fs{
-  fix:=bw_fix()
-  ?str_len(fix)>0{^file_exists(as_path(str_concat(fix,"/list.json")))}
-  ^file_exists(verify.below(home(),"bw-session"))
-}
-
-f/bw_cache()>V[S,path]/io,fs{^verify.below(home(),"bw-cache")}
-
-f/rbw_list()>S/io,fs{
-  fix:=bw_fix()
-  ?str_len(fix)>0{^read_file(as_path(str_concat(fix,"/list.json")))}
-  p:=verify.below(bw_cache(),"list.json")
-  ?file_exists(p)==false{^""}
-  ^read_file(p)
-}
-
-f/rbw_get(id:S)>S/io,fs{
-  fix:=bw_fix()
-  ?str_len(fix)>0{
-    p:=as_path(str_concat(fix,str_concat("/get/",str_concat(id,".json"))))
-    ?file_exists(p)==false{^""}
-    ^read_file(p)
-  }
-  q:=verify.below(bw_cache(),str_concat(id,".json"))
-  ?file_exists(q)==false{^""}
-  ^read_file(q)
-}
-
-f/uri_of(data:Json)>S{
-  all:=uris_of(data)
-  ?str_len(all)==0{^""}
-  cut:=str_find(all,"\n")
-  ?cut<0{^all}
-  ^str_slice(all,0,cut)
-}
-
-f/uris_of(data:Json)>S{
-  uris:=map_or(data,"uris",json_parse("[]"))
-  ?json_stringify(uris)=="null"{^""}
-  out:=""
-  i:=0
-  one:=json_parse("null")
-  u:=""
-  @i<len(uris){
-    one=get(uris,i)
-    u=""
-    ?json_stringify(one)!="null"{
-      ?str_find(json_stringify(one),"\"")==0{u=one}
-      ?str_len(u)==0{u=text(one,"uri")}
-    }
-    ?str_len(u)>0{
-      ?str_len(out)>0{out=str_concat(out,"\n")}
-      out=str_concat(out,u)
-    }
-    i=i+1
-  }
-  ^out
-}
-
-f/kind_of(data:Json)>S{
-  ?str_len(text(data,"number"))>0{^"card"}
-  ?str_len(text(data,"cardholder_name"))>0{^"card"}
-  ?str_len(text(data,"private_key"))>0{^"ssh"}
-  ?str_len(text(data,"first_name"))>0{^"identity"}
-  ?str_len(text(data,"ssn"))>0{^"identity"}
-  ?str_len(text(data,"username"))>0{^"login"}
-  ?str_len(text(data,"password"))>0{^"login"}
-  ^"note"
-}
-
-f/extra_of(entry:Json,data:Json,kind:S)>S{
-  out:=""
-  ?kind=="card"{
-    out=str_join(["brand ",text(data,"brand"),"\nexpiry ",text(data,"exp_month"),"/",text(data,"exp_year"),"\ncode ",text(data,"code")],"")
-  }
-  ?kind=="identity"{
-    out=str_join(["name ",text(data,"first_name")," ",text(data,"last_name"),"\nemail ",text(data,"email"),"\nphone ",text(data,"phone"),"\naddress ",text(data,"address1")," ",text(data,"city"),"\nssn ",text(data,"ssn"),"\nlicense ",text(data,"license_number"),"\npassport ",text(data,"passport_number")],"")
-  }
-  ?kind=="ssh"{
-    out=str_join(["fingerprint ",text(data,"fingerprint"),"\npublic ",text(data,"public_key")],"")
-  }
-  fields:=map_or(entry,"fields",json_parse("[]"))
-  ?json_stringify(fields)!="null"{
-    i:=0
-    @i<len(fields){
-      ?str_len(out)>0{out=str_concat(out,"\n")}
-      out=str_concat(out,str_concat(text(get(fields,i),"name"),str_concat(": ",text(get(fields,i),"value"))))
-      i=i+1
-    }
-  }
-  ^out
-}
-
-f/hist_of(entry:Json)>S{
-  rows:=map_or(entry,"history",json_parse("[]"))
-  ?json_stringify(rows)=="null"{^""}
-  out:=""
-  i:=0
-  @i<len(rows){
-    ?str_len(out)>0{out=str_concat(out,"\n")}
-    out=str_concat(out,str_concat(text(get(rows,i),"last_used_date"),str_concat("  ",text(get(rows,i),"password"))))
-    i=i+1
-  }
-  ^out
-}
-
-f/attach_of(entry:Json)>S{
-  rows:=map_or(entry,"attachments",json_parse("[]"))
-  ?json_stringify(rows)=="null"{^""}
-  ?len(rows)<1{^""}
-  ^json_stringify(rows)
-}
 
 f/sync_file()>V[S,path]/io,fs{^verify.below(home(),"syncdir")}
 
@@ -1423,48 +1072,6 @@ f/find_url(items:L[Json],page:S)>I{
   ^0-1
 }
 
-f/rbw_sync()>B/io,fs,net{
-  fix:=bw_fix()
-  ?str_len(fix)>0{^true}
-  ^bw_sync()
-}
-
-f/rbw_has(name:S,user:S)>B/io,fs{
-  raw:=rbw_list()
-  ?json_ok(raw)==false{^false}
-  rows:=json_parse(raw)
-  i:=0
-  @i<len(rows){
-    ?text(get(rows,i),"name")==name{
-      ?text(get(rows,i),"user")==user{^true}
-    }
-    i=i+1
-  }
-  ^false
-}
-
-f/rbw_push(items:L[Json])>I/io,fs,net{
-  fix:=bw_fix()
-  n:=0
-  i:=0
-  d:=json_parse("{}")
-  @i<len(items){
-    d=get(items,i)
-    ?str_len(text(d,"name"))>0{
-      ?rbw_has(text(d,"name"),text(d,"user"))==false{
-        ?str_len(fix)>0{
-          wr:=write_file(as_path(str_concat(fix,"/pushed")),str_concat(text(d,"name"),"\n"))
-          n=n+1
-        }
-        ?str_len(fix)==0{
-          ?bw_add(d)==true{n=n+1}
-        }
-      }
-    }
-    i=i+1
-  }
-  ^n
-}
 
 f/sock_path()>V[S,path]/io,fs{^verify.below(home(),"sock")}
 
@@ -1599,70 +1206,6 @@ f/already(items:L[Json],name:S,user:S,folder:S)>B{
   ^false
 }
 
-f/import_rbw(items:L[Json])>L[Json]/io,fs{
-  raw:=rbw_list()
-  ?json_ok(raw)==false{^items}
-  rows:=json_parse(raw)
-  i:=0
-  id:=""
-  body:=""
-  entry:=json_parse("{}")
-  data:=json_parse("{}")
-  name:=""
-  user:=""
-  pass:=""
-  url:=""
-  note:=""
-  folder:=""
-  totp:=""
-  kind:=""
-  @i<len(rows){
-    id=text(get(rows,i),"id")
-    ?str_len(id)>0{
-      body=rbw_get(id)
-      ?json_ok(body)==true{
-        entry=json_parse(body)
-        data=map_or(entry,"data",json_parse("{}"))
-        ?json_stringify(data)=="null"{data=json_parse("{}")}
-        name=text(entry,"name")
-        kind=kind_of(data)
-        user=text(data,"username")
-        pass=text(data,"password")
-        ?kind=="card"{
-          user=text(data,"cardholder_name")
-          pass=text(data,"number")
-        }
-        ?kind=="identity"{
-          user=text(data,"email")
-          ?str_len(user)==0{user=text(data,"username")}
-          pass=text(data,"ssn")
-        }
-        ?kind=="ssh"{
-          user=text(data,"fingerprint")
-          pass=text(data,"private_key")
-        }
-        url=uri_of(data)
-        note=text(entry,"notes")
-        folder=text(entry,"folder")
-        totp=text(data,"totp")
-        ?str_len(name)>0{
-          got:=attach_of(entry)
-          at:=find_at(items,name,user,folder)
-          ?at<0{
-            items=push(items,item_full(name,user,pass,url,note,folder,totp,kind,uris_of(data),extra_of(entry,data,kind),hist_of(entry),got))
-          }
-          ?at>=0{
-            old:=get(items,at)
-            ?str_len(got)==0{got=text(old,"attach")}
-            items=list_set(items,at,item_full(name,user,pass,url,note,folder,totp,kind,uris_of(data),extra_of(entry,data,kind),hist_of(entry),got))
-          }
-        }
-      }
-    }
-    i=i+1
-  }
-  ^items
-}
 
 f/e()>S/io{
   b:=ffi_mem(2)
@@ -2047,7 +1590,7 @@ f/frame(cols:I,rows:I,mode:S,items:L[Json],ids:L[I],sel:I,q:S,status:S,secret:S,
     ?len(ids)==0{
       empty_y:=ein.y+2
       ?ein.h>8{empty_y=ein.y+(ein.h/2)-2}
-      empty_txt:="No entries yet\n\na    add an entry\ni    import from Bitwarden\n/    search"
+      empty_txt:="No entries yet\n\na    add an entry\n/    search"
       ?str_len(q)>0{empty_txt="No entries match this search\n\nesc    clear the search"}
       ?ein.h>4{buf=tui.paragraph(buf,tui.rect(ein.x,empty_y,ein.w,6),empty_txt,dim,1)}
     }
@@ -2212,21 +1755,6 @@ f/frame(cols:I,rows:I,mode:S,items:L[Json],ids:L[I],sel:I,q:S,status:S,secret:S,
     title="save attachments"
     shown_line=with_caret(secret,str_len(secret),0)
   }
-  ?mode=="bwmail"{
-    prompt=1
-    title="bitwarden email"
-    shown_line=with_caret(secret,str_len(secret),0)
-  }
-  ?mode=="bwpass"{
-    prompt=1
-    title="bitwarden password"
-    shown_line=stars(str_len(secret))
-  }
-  ?mode=="bwcode"{
-    prompt=1
-    title="bitwarden code"
-    shown_line=with_caret(secret,str_len(secret),0)
-  }
   ?mode=="delete"{
     prompt=1
     title="delete"
@@ -2255,7 +1783,7 @@ f/frame(cols:I,rows:I,mode:S,items:L[Json],ids:L[I],sel:I,q:S,status:S,secret:S,
       ?gin.h>3{buf=tui.gauge(buf,tui.rect(gin.x,gin.y+3,gin.w,1),gen_len*100/64,edge)}
     }
   }
-  keys:="a add   / search   enter open   c copy   i Bitwarden   l lock   q quit"
+  keys:="a add   / search   enter open   c copy   l lock   q quit"
   ?mode=="search"{keys="type to search    enter done    esc clear"}
   ?mode=="view"{keys="c password   u user   t code   r reveal   e edit   d delete   esc back"}
   ?mode=="edit"{keys="tab field   arrows cursor   ctrl-g generator   enter save   esc cancel"}
@@ -2391,68 +1919,6 @@ f/smoke()>U/io,fs{
     print("SMOKE flat fields failed")
     exit(1)
   }
-  fix:=bw_fix()
-  ?str_len(fix)>0{
-    before:=len(got)
-    got=import_rbw(got)
-    ?len(got)!=before+4{
-      print("SMOKE import failed")
-      exit(1)
-    }
-    got=import_rbw(got)
-    ?len(got)!=before+4{
-      print("SMOKE import update failed")
-      exit(1)
-    }
-    ok=save_at(path,got,pw)
-    imported:=0
-    j:=0
-    @j<len(got){
-      ?text(get(got,j),"user")=="bea"{
-        imported=1
-        ?str_find(text(get(got,j),"urls"),"bank.test")<0{
-          print("SMOKE import urls failed")
-          exit(1)
-        }
-      }
-      j=j+1
-    }
-    ?imported==0{
-      print("SMOKE import user failed")
-      exit(1)
-    }
-    found:=0
-    j:=0
-    @j<len(got){
-      ?text(get(got,j),"kind")=="card"{found=found+1}
-      ?text(get(got,j),"kind")=="ssh"{found=found+1}
-      ?text(get(got,j),"kind")=="identity"{found=found+1}
-      ?str_find(text(get(got,j),"extra"),"pin:")>=0{found=found+1}
-      ?str_find(text(get(got,j),"hist"),"old-pass")>=0{found=found+1}
-      ?str_find(text(get(got,j),"attach"),"note.txt")>=0{found=found+1}
-      j=j+1
-    }
-    ?found<6{
-      print("SMOKE import detail failed")
-      exit(1)
-    }
-    j=0
-    @j<len(got){
-      ?str_find(text(get(got,j),"attach"),"note.txt")>=0{
-        outdir:=verify.below(home(),"out")
-        n:=extract_to(get(got,j),outdir)
-        ?n<1{
-          print("SMOKE attachment extract failed")
-          exit(1)
-        }
-        ?file_exists(verify.below(outdir,"note.txt"))==false{
-          print("SMOKE attachment file missing")
-          exit(1)
-        }
-      }
-      j=j+1
-    }
-  }
   print("SMOKE ok")
 }
 
@@ -2514,7 +1980,6 @@ f/main()>U/io,fs,ffi,net{
   status:=""
   secret:=""
   first:=""
-  bwpw:=""
   reveal:=0
   draft:=blank()
   field:=0
@@ -2581,9 +2046,7 @@ f/main()>U/io,fs,ffi,net{
         reveal=0
         secret=""
         draft=blank()
-        gone_idle:=bw_lock()
         first=""
-        bwpw=""
         ?str_len(clip)>0{cleared:=clip_clear_if(clip)}
         clip=""
         mode="unlock"
@@ -2641,9 +2104,6 @@ f/main()>U/io,fs,ffi,net{
           ?mode=="sync"{secret=str_concat(secret,ev.ch)}
           ?mode=="attach"{secret=str_concat(secret,ev.ch)}
           ?mode=="extract"{secret=str_concat(secret,ev.ch)}
-          ?mode=="bwmail"{secret=str_concat(secret,ev.ch)}
-          ?mode=="bwpass"{secret=str_concat(secret,ev.ch)}
-          ?mode=="bwcode"{secret=str_concat(secret,ev.ch)}
           ?mode=="edit"{
             draft=list_set(draft,field,str_concat(get(draft,field),ev.ch))
             caret=str_len(get(draft,field))
@@ -2841,10 +2301,8 @@ f/main()>U/io,fs,ffi,net{
             pw=""
             q=""
             first=""
-            bwpw=""
             sel=0
             reveal=0
-            gone_bw:=bw_lock()
             ?str_len(clip)>0{cleared3:=clip_clear_if(clip)}
             clip=""
             mode="unlock"
@@ -2895,35 +2353,6 @@ f/main()>U/io,fs,ffi,net{
               first=""
               mode="rekey"
               status="new master password"
-            }
-            ?b0==105{
-              ?rbw_ready()==false{
-                secret=""
-                mode="bwmail"
-                status="Bitwarden email, then enter"
-              }
-              ?rbw_ready()==true{
-                synced:=rbw_sync()
-                before:=len(items)
-                items=import_rbw(items)
-                saved_im:=save_at(path,items,pw)
-                status=str_concat("imported ",str_concat(str_int(len(items)-before)," new entries"))
-                ?synced==false{status="Bitwarden sync failed, local import finished"}
-                ?saved_im==false{status="imported, but the vault did not save"}
-              }
-            }
-            ?b0==98{
-              ?rbw_ready()==false{
-                secret=""
-                mode="bwmail"
-                status="Bitwarden email, then enter"
-              }
-              ?rbw_ready()==true{
-                sent:=rbw_push(items)
-                synced_b:=rbw_sync()
-                status=str_concat("sent ",str_concat(str_int(sent)," entries to Bitwarden"))
-                ?synced_b==false{status="sent entries, but Bitwarden sync failed"}
-              }
             }
             ?b0==118{
               items=[]
@@ -3318,87 +2747,6 @@ f/main()>U/io,fs,ffi,net{
               mode="list"
               ?str_len(pw)==0{mode="unlock"}
               status=""
-            }
-          }
-        }
-        ?was=="bwmail"{
-          ?mode=="bwmail"{
-            ?esc(b0,b1)==true{
-              secret=""
-              mode="list"
-              status=""
-            }
-            ?bs(b0)==true{
-              ?str_len(secret)>0{secret=str_slice(secret,0,prev_at(secret,str_len(secret)))}
-            }
-            ?typed(b0)==true{secret=str_concat(secret,glyph)}
-            ?enter(b0)==true{
-              ?str_len(secret)>0{
-                first=secret
-                secret=""
-                mode="bwpass"
-                status="Bitwarden master password"
-              }
-            }
-          }
-        }
-        ?was=="bwpass"{
-          ?mode=="bwpass"{
-            ?esc(b0,b1)==true{
-              secret=""
-              first=""
-              mode="list"
-              status=""
-            }
-            ?bs(b0)==true{
-              ?str_len(secret)>0{secret=str_slice(secret,0,prev_at(secret,str_len(secret)))}
-            }
-            ?typed(b0)==true{secret=str_concat(secret,glyph)}
-            ?enter(b0)==true{
-              bwpw=secret
-              ans:=bw_login(first,bwpw,"")
-              secret=""
-              ?ans=="2fa"{
-                mode="bwcode"
-                status="Bitwarden authenticator code"
-              }
-              ?ans=="ok"{
-                first=""
-                bwpw=""
-                mode="list"
-                status="Bitwarden unlocked, press i to import"
-              }
-              ?ans!="ok"{
-                ?ans!="2fa"{
-                  first=""
-                  bwpw=""
-                  mode="list"
-                  status=ans
-                }
-              }
-            }
-          }
-        }
-        ?was=="bwcode"{
-          ?mode=="bwcode"{
-            ?esc(b0,b1)==true{
-              secret=""
-              first=""
-              mode="list"
-              status=""
-            }
-            ?bs(b0)==true{
-              ?str_len(secret)>0{secret=str_slice(secret,0,prev_at(secret,str_len(secret)))}
-            }
-            ?typed(b0)==true{secret=str_concat(secret,glyph)}
-            ?enter(b0)==true{
-              ans:=bw_login(first,bwpw,secret)
-              secret=""
-              first=""
-              bwpw=""
-              mode="list"
-              status="Bitwarden unlocked, press i to import"
-              ?ans!="ok"{status=ans}
             }
           }
         }

@@ -2,9 +2,7 @@
 
 Terminal password vault, written in Lyn.
 
-Vault keeps a local file sealed with a master password. The browser talks to that same open Vault. Bitwarden import talks to the Bitwarden server from Lyn. Import, sync, and the browser bridge do not print secrets.
-
-This is not a 1:1 clone of Bitwarden.
+Vault keeps a local file sealed with a master password. The browser talks to that same open Vault. The browser bridge does not print secrets.
 
 ## Run
 
@@ -35,7 +33,6 @@ flowchart TD
   vault --> keys["keys and lock"]
   vault --> file["local sealed vault"]
   vault --> clip["terminal clipboard"]
-  vault --> bw["Bitwarden HTTPS"]
   vault --> sock["local browser socket"]
   host["vault-host from host.lyn"] --> sock
   popup["browser popup"] --> host
@@ -81,8 +78,6 @@ sequenceDiagram
 - `d`: delete
 - Ctrl-G: generator while editing. Left and right change length. `s` toggles symbols
 - `p`: change the master password
-- `i`: sign in to Bitwarden if needed, then import and update entries
-- `b`: send entries that Bitwarden does not already have, then sync
 - `x`: export the encrypted vault
 - `k`: restore `vault.bak`
 - `y`: set a sync folder. After unlock, Vault merges entries from that folder. A differing copy is kept as `name (sync)`
@@ -97,13 +92,9 @@ The vault locks after two minutes without a key. A copied secret is cleared from
 
 Typing accepts UTF-8, including `ñ` and accented letters.
 
-## Import
+## Attachments
 
-Bitwarden login, card, identity, secure note, and SSH key fields come from the sync reply after Vault opens them. A matching entry is updated. A file can also be attached inside Vault and saved back out with `o`.
-
-Bitwarden accounts that use Argon2 are not opened yet. PBKDF2 accounts are.
-
-Press `i` in the unlocked vault. If Vault is not signed in to Bitwarden, it asks for the Bitwarden email, password, and code. The import stays inside Vault and does not print the entries.
+A file can be attached inside Vault with `f` and saved back out with `o`.
 
 ## Browser
 
@@ -124,9 +115,9 @@ Firefox is not installed on this machine. The installed browser is Zen, which us
 
 ## Crypto
 
-The master password is stretched with PBKDF2-HMAC-SHA256. The vault is sealed with ChaCha20 and HMAC-SHA256. Authenticator codes use HMAC-SHA1, because that is what TOTP asks for. Bitwarden fields use AES-256-CBC and HMAC-SHA256.
+The master password is stretched with PBKDF2-HMAC-SHA256. The vault is sealed with ChaCha20 and HMAC-SHA256. Authenticator codes use HMAC-SHA1, because that is what TOTP asks for.
 
-Copy uses the terminal clipboard sequence. Bitwarden sync uses Lyn HTTPS.
+Copy uses the terminal clipboard sequence.
 
 The screen is drawn with `std/tui.lyn`. The theme is white. The list uses a folder column with counts, a search line, an entry table, and a detail panel. An empty vault shows the next keys in the middle of the entry panel. The status line keeps the shortcuts visible. Unlock and the other prompts sit in a centered block. A headless drawing, with sample rows and no vault file, is:
 
