@@ -102,7 +102,7 @@ The master password is stretched with PBKDF2-HMAC-SHA256. The vault is sealed wi
 
 Copy uses the terminal clipboard sequence. Bitwarden sync uses Lyn HTTPS.
 
-The screen is drawn with `std/tui.lyn`. The theme is white. The list uses a folder column, an entry table, and a detail panel. Unlock and the other prompts sit in a centered block. A headless drawing, with sample rows and no vault file, is:
+The screen is drawn with `std/tui.lyn`. The theme is white. The list uses a folder column with counts, a search line, an entry table, and a detail panel. An empty vault shows the next keys in the middle of the entry panel. The status line keeps the shortcuts visible. Unlock and the other prompts sit in a centered block. A headless drawing, with sample rows and no vault file, is:
 
 ```bash
 VAULT_TUI=dump LYN_ROOT=/datos/Proyectos/lyn /datos/Proyectos/lyn/target/debug/lyn /datos/Proyectos/clave/vault.lyn

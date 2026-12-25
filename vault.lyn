@@ -1851,6 +1851,17 @@ f/tone(fr:I,fg:I,fb:I,br:I,bgc:I,bb:I)>Style{
   ^tui.style(tui.rgb(fr,fg,fb),tui.rgb(br,bgc,bb))
 }
 
+f/folder_n(items:L[Json],name:S)>I{
+  ?name=="All"{^len(items)}
+  n:=0
+  i:=0
+  @i<len(items){
+    ?text(get(items,i),"folder")==name{n=n+1}
+    i=i+1
+  }
+  ^n
+}
+
 f/mid_box(cols:I,rows:I,w:I,h:I)>Rect{
   ?w>cols-4{w=cols-4}
   ?h>rows-8{h=rows-8}
@@ -1883,22 +1894,23 @@ f/frame(cols:I,rows:I,mode:S,items:L[Json],ids:L[I],sel:I,q:S,status:S,secret:S,
   head:=get(parts,0)
   body:=get(parts,1)
   stat:=get(parts,2)
-  buf=tui.block_round(buf,head,str_concat("vault  ",vault),edge)
+  buf=tui.block_round(buf,head,"VAULT",edge)
   listing:=0
   ?mode=="list"{listing=1}
   ?mode=="search"{listing=1}
-  tab_w:=0
-  ti:=0
-  @ti<len(folders){
-    tab_w=tab_w+width(get(folders,ti))+3
-    ti=ti+1
-  }
   head_in:=tui.margin(head,2,1)
+  meta:=mode
   ?listing==1{
-    ?tab_w<head_in.w{buf=tui.tabs(buf,head_in,folders,fold,dim,hot)}
-    ?tab_w>=head_in.w{buf=tui.paragraph(buf,head_in,str_concat(str_int(len(ids))," entries"),dim,0)}
+    meta=str_concat(vault,str_concat("    unlocked    ",str_concat(str_int(len(ids))," shown")))
+    ?len(items)!=len(ids){meta=str_concat(meta,str_concat("    ",str_concat(str_int(len(items))," total")))}
   }
-  ?listing==0{buf=tui.paragraph(buf,head_in,mode,dim,0)}
+  ?mode=="unlock"{meta="locked"}
+  ?mode=="create"{meta="new vault"}
+  ?listing==1{
+    ?cols<72{buf=tui.tabs(buf,head_in,folders,fold,dim,hot)}
+    ?cols>=72{buf=tui.paragraph(buf,head_in,meta,dim,0)}
+  }
+  ?listing==0{buf=tui.paragraph(buf,head_in,meta,dim,0)}
   d:=json_parse("{}")
   i:=0
   line:=""
@@ -1917,16 +1929,24 @@ f/frame(cols:I,rows:I,mode:S,items:L[Json],ids:L[I],sel:I,q:S,status:S,secret:S,
       side:=get(cols_r,0)
       buf=tui.block_round(buf,side,"folders",edge)
       fin:=tui.margin(side,1,1)
+      shown_folders:=[]
+      fi:=0
+      @fi<len(folders){
+        shown_folders=push(shown_folders,str_concat(get(folders,fi),str_concat("  ",str_int(folder_n(items,get(folders,fi))))))
+        fi=fi+1
+      }
       ?fin.w>1{
-        buf=tui.list_mark(buf,fin,folders,tui.list_state(fold,0),dim,on,"›")
+        buf=tui.list_mark(buf,fin,shown_folders,tui.list_state(fold,0),dim,on,"›")
       }
     }
     buf=tui.block_round(buf,entries,"entries",edge)
     ein:=tui.margin(entries,1,1)
-    find:="search   /"
-    ?str_len(q)>0{find=str_concat("search   ",q)}
-    ?mode=="search"{find=str_concat("search   ",with_caret(q,str_len(q),0))}
-    ?ein.h>0{buf=tui.paragraph(buf,tui.rect(ein.x,ein.y,ein.w,1),find,dim,0)}
+    find:="Search    /    name, user, or URL"
+    ?str_len(q)>0{find=str_concat("Search    ",q)}
+    ?mode=="search"{find=str_concat("Search    ",with_caret(q,str_len(q),0))}
+    find_ink:=dim
+    ?mode=="search"{find_ink=hot}
+    ?ein.h>0{buf=tui.paragraph(buf,tui.rect(ein.x,ein.y,ein.w,1),find,find_ink,0)}
     table_h:=ein.h-2
     ?table_h<1{table_h=1}
     table_w:=ein.w
@@ -1950,20 +1970,28 @@ f/frame(cols:I,rows:I,mode:S,items:L[Json],ids:L[I],sel:I,q:S,status:S,secret:S,
       table_w=ein.w-2
       ?table_w<8{table_w=ein.w}
     }
-    ?ein.h>2{
-      buf=tui.table_mark(buf,tui.rect(ein.x,ein.y+2,table_w,table_h),rows_e,[tui.length(name_w),tui.length(user_w),tui.fill(1)],tui.table_state(sel,start),"name\tuser\turl","","›",ink,on)
+    ?len(ids)>0{
+      ?ein.h>2{
+        buf=tui.table_mark(buf,tui.rect(ein.x,ein.y+2,table_w,table_h),rows_e,[tui.length(name_w),tui.length(user_w),tui.fill(1)],tui.table_state(sel,start),"name\tuser\turl","","›",ink,on)
+      }
     }
     ?len(ids)>vis{
       ?ein.h>2{buf=tui.scrollbar(buf,tui.rect(ein.x+ein.w-1,ein.y+2,1,table_h),start,len(ids),edge)}
     }
     ?len(ids)==0{
-      ?ein.h>3{buf=tui.paragraph(buf,tui.rect(ein.x,ein.y+3,ein.w,1),"no entries    a adds one",dim,0)}
+      empty_y:=ein.y+2
+      ?ein.h>8{empty_y=ein.y+(ein.h/2)-2}
+      empty_txt:="No entries yet\n\na    add an entry\ni    import from Bitwarden\n/    search"
+      ?str_len(q)>0{empty_txt="No entries match this search\n\nesc    clear the search"}
+      ?ein.h>4{buf=tui.paragraph(buf,tui.rect(ein.x,empty_y,ein.w,6),empty_txt,dim,1)}
     }
     ?detail.w>4{
       buf=tui.block_round(buf,detail,"entry",edge)
       din:=tui.margin(detail,1,1)
       ?len(ids)==0{
-        ?din.h>0{buf=tui.paragraph(buf,tui.rect(din.x,din.y,din.w,1),"nothing selected",dim,0)}
+        detail_txt:="Nothing selected\n\nAdd an entry and its\nuser, password, and\ncode appear here."
+        ?len(items)>0{detail_txt="Nothing selected\n\nenter   open\nc       copy password\nu       copy user\nw       copy URL"}
+        ?din.h>1{buf=tui.paragraph(buf,tui.rect(din.x,din.y,din.w,din.h),detail_txt,dim,0)}
       }
       ?len(ids)>0{
         ?sel<0{sel=0}
@@ -1973,10 +2001,10 @@ f/frame(cols:I,rows:I,mode:S,items:L[Json],ids:L[I],sel:I,q:S,status:S,secret:S,
         ?reveal==1{pass=text(d,"pass")}
         fields:=[
           text(d,"name"),
-          str_concat("user    ",text(d,"user")),
-          str_concat("pass    ",pass),
-          str_concat("url     ",text(d,"url")),
-          str_concat("folder  ",text(d,"folder"))
+          str_concat("user      ",text(d,"user")),
+          str_concat("password  ",pass),
+          str_concat("url       ",text(d,"url")),
+          str_concat("folder    ",text(d,"folder"))
         ]
         fi:=0
         @fi<len(fields){
@@ -1986,12 +2014,13 @@ f/frame(cols:I,rows:I,mode:S,items:L[Json],ids:L[I],sel:I,q:S,status:S,secret:S,
         code:=totp_at(text(d,"totp"),when)
         lefts:=30-(when-when/30*30)
         ?str_len(code)>0{
-          ?din.h>6{buf=tui.paragraph(buf,tui.rect(din.x,din.y+5,din.w,1),str_concat("totp    ",code),hot,0)}
+          ?din.h>6{buf=tui.paragraph(buf,tui.rect(din.x,din.y+5,din.w,1),str_concat("code      ",code),hot,0)}
           ?din.h>7{buf=tui.gauge_label(buf,tui.rect(din.x,din.y+6,din.w,1),lefts*100/30,str_concat(str_int(lefts),"s"),ink)}
         }
         ?str_len(code)==0{
-          ?din.h>6{buf=tui.paragraph(buf,tui.rect(din.x,din.y+5,din.w,1),"totp    none",dim,0)}
+          ?din.h>6{buf=tui.paragraph(buf,tui.rect(din.x,din.y+5,din.w,1),"code      none",dim,0)}
         }
+        ?din.h>9{buf=tui.paragraph(buf,tui.rect(din.x,din.y+8,din.w,3),"enter open\nc copy password\nr reveal",dim,0)}
       }
     }
   }
@@ -2067,9 +2096,9 @@ f/frame(cols:I,rows:I,mode:S,items:L[Json],ids:L[I],sel:I,q:S,status:S,secret:S,
   shown_line:=""
   ?mode=="unlock"{
     prompt=1
-    title="unlock"
+    title="VAULT"
     hint="enter unlock"
-    shown_line=str_concat("master password   ",stars(str_len(secret)))
+    shown_line=str_concat("Master password   ",stars(str_len(secret)))
   }
   ?mode=="create"{
     prompt=1
@@ -2160,19 +2189,16 @@ f/frame(cols:I,rows:I,mode:S,items:L[Json],ids:L[I],sel:I,q:S,status:S,secret:S,
       ?gin.h>3{buf=tui.gauge(buf,tui.rect(gin.x,gin.y+3,gin.w,1),gen_len*100/64,edge)}
     }
   }
-  foot:=status
-  ?str_len(foot)==0{foot="enter open   a add   / search   c pass   u user   w url   t totp   l lock   q quit"}
-  ?mode=="search"{
-    ?str_len(status)==0{foot="type to search    enter done    esc clear"}
-  }
-  ?mode=="view"{
-    ?str_len(status)==0{foot="c pass   u user   t totp   r reveal   e edit   f attach   o save file   d delete   esc back"}
-  }
-  ?mode=="edit"{
-    ?str_len(status)==0{foot="tab field   arrows cursor   ctrl-g generator   ctrl-r reveal   enter save   esc cancel"}
-  }
+  keys:="a add   / search   enter open   c copy   i Bitwarden   l lock   q quit"
+  ?mode=="search"{keys="type to search    enter done    esc clear"}
+  ?mode=="view"{keys="c password   u user   t code   r reveal   e edit   d delete   esc back"}
+  ?mode=="edit"{keys="tab field   arrows cursor   ctrl-g generator   enter save   esc cancel"}
+  ?mode=="unlock"{keys="type the master password    enter unlock"}
+  ?mode=="create"{keys="choose a master password    enter continues"}
+  foot:=keys
+  ?str_len(status)>0{foot=str_concat(status,str_concat("    ",keys))}
   ?mode=="unlock"{
-    ?str_len(status)==0{foot="type the master password    enter unlock"}
+    ?str_len(status)>0{foot=status}
   }
   buf=tui.block_round(buf,stat,"status",edge)
   buf=tui.paragraph(buf,tui.margin(stat,2,1),foot,dim,0)
@@ -2200,7 +2226,7 @@ f/dump_ui()>U/io,ffi{
   filled:=frame(cols,rows,"list",items,ids,0,"","unlocked","",0,[],0,0,"",folders,0,"vault",["vault"],0,0,20,0,1700000000)
   print(tui.plain(filled))
   print("---")
-  empty:=frame(cols,rows,"list",[],[],0,"","no entries","",0,[],0,0,"",["All"],0,"vault",["vault"],0,0,20,0,0)
+  empty:=frame(cols,rows,"list",[],[],0,"","unlocked","",0,[],0,0,"",["All"],0,"vault",["vault"],0,0,20,0,0)
   print(tui.plain(empty))
   tui.drop(lock_buf)
   tui.drop(filled)
