@@ -1373,14 +1373,42 @@ f/host_of(url:S)>S{
   ^s
 }
 
+f/ends(s:S,tail:S)>B{
+  n:=str_len(s)
+  m:=str_len(tail)
+  ?n<m{^false}
+  ^str_slice(s,n-m,n)==tail
+}
+
+f/google_site(host:S)>B{
+  ?host=="accounts.google.com"{^true}
+  ?host=="youtube.com"{^true}
+  ?host=="youtu.be"{^true}
+  ?host=="google.com"{^true}
+  ?host=="gmail.com"{^true}
+  ?ends(host,".google.com")==true{^true}
+  ?ends(host,".youtube.com")==true{^true}
+  ?ends(host,".gmail.com")==true{^true}
+  ^false
+}
+
+f/host_hit(saved:S,page:S)>B{
+  ?str_len(saved)<1{^false}
+  ?saved==page{^true}
+  ?google_site(saved)==true{
+    ?google_site(page)==true{^true}
+  }
+  ^false
+}
+
 f/url_hit(item:Json,page:S)>B{
   host:=host_of(page)
   ?str_len(host)<1{^false}
-  ?host_of(text(item,"url"))==host{^true}
+  ?host_hit(host_of(text(item,"url")),host)==true{^true}
   lines:=str_split(text(item,"urls"),"\n")
   i:=0
   @i<len(lines){
-    ?host_of(get(lines,i))==host{^true}
+    ?host_hit(host_of(get(lines,i)),host)==true{^true}
     i=i+1
   }
   ^false
@@ -1478,6 +1506,17 @@ f/bridge(req:S,items:L[Json],ready:B,path:S,pw:S)>L/io,fs{
   ?op=="ping"{
     ?ready==false{^["{\"ok\":false,\"error\":\"unlock Vault\"}",items,""]}
     ^["{\"ok\":true,\"unlocked\":true}",items,""]
+  }
+  ?op=="unlock"{
+    ?ready==true{^["{\"ok\":true,\"unlocked\":true}",items,""]}
+    pass:=text(d,"pass")
+    ?str_len(pass)==0{^["{\"ok\":false,\"error\":\"password is required\"}",items,""]}
+    ?unlock_at(path,pass)==false{^["{\"ok\":false,\"error\":\"wrong password\"}",items,""]}
+    items=load_at(path,pass)
+    items=merge_sync(path,items,pass)
+    kept:=save_at(path,items,pass)
+    ?kept==false{^["{\"ok\":false,\"error\":\"could not save the vault\"}",items,"could not save the vault"]}
+    ^["{\"ok\":true,\"unlocked\":true}",items,"unlocked from the browser","1",pass]
   }
     ?ready==false{^["{\"ok\":false,\"error\":\"unlock Vault\"}",items,""]}
   ?op=="matches"{
@@ -2574,6 +2613,14 @@ f/main()>U/io,fs,ffi,net{
             ans:=bridge(req,items,unlocked==1,path,pw)
             items=get(ans,1)
             ?str_len(get(ans,2))>0{status=get(ans,2)}
+            ?len(ans)>4{
+              ?get(ans,3)=="1"{
+                pw=get(ans,4)
+                mode="list"
+                secret=""
+                last=now_ms()
+              }
+            }
             sock_reply(client,get(ans,0))
             hung:=link.hang_up(client)
           }

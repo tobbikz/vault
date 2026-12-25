@@ -2,7 +2,7 @@
 
 Terminal password vault, written in Lyn.
 
-Vault keeps a local file sealed with a master password. Bitwarden sync talks to the Bitwarden server from Lyn. Import and sync do not print secrets.
+Vault keeps a local file sealed with a master password. The browser talks to that same open Vault. Bitwarden import talks to the Bitwarden server from Lyn. Import, sync, and the browser bridge do not print secrets.
 
 This is not a 1:1 clone of Bitwarden.
 
@@ -37,10 +37,30 @@ flowchart TD
   vault --> clip["terminal clipboard"]
   vault --> bw["Bitwarden HTTPS"]
   vault --> sock["local browser socket"]
-  host["lyn host.lyn"] --> sock
-  browser["browser extension"] --> host
+  host["vault-host from host.lyn"] --> sock
+  popup["browser popup"] --> host
+  page["page content script"] --> host
+  popup --> unlock["master password in the popup"]
+  unlock --> vault
   tui --> screen["white vault"]
   file --> screen
+```
+
+## Browser flow
+
+```mermaid
+sequenceDiagram
+  participant Page
+  participant Popup
+  participant Host as vault-host
+  participant Vault as vault.lyn
+  Popup->>Host: ping
+  Host->>Vault: locked or unlocked
+  Popup->>Host: unlock with the master password
+  Host->>Vault: open the sealed file
+  Page->>Host: save or fill
+  Host->>Vault: write or read the entry
+  Popup->>Page: fill the chosen login
 ```
 
 ## Controls
@@ -83,6 +103,8 @@ Bitwarden login, card, identity, secure note, and SSH key fields come from the s
 
 Bitwarden accounts that use Argon2 are not opened yet. PBKDF2 accounts are.
 
+Press `i` in the unlocked vault. If Vault is not signed in to Bitwarden, it asks for the Bitwarden email, password, and code. The import stays inside Vault and does not print the entries.
+
 ## Browser
 
 The browser runs the extension in JavaScript. The native host is `host.lyn`, built once as a program the browser can start:
@@ -92,9 +114,13 @@ LYN_ROOT=/datos/Proyectos/lyn /datos/Proyectos/lyn/target/debug/lyn --aot /datos
 LYN_ROOT=/datos/Proyectos/lyn /datos/Proyectos/lyn/target/debug/lyn /datos/Proyectos/clave/install.lyn
 ```
 
-Then load `/datos/Proyectos/clave/browser` once from the browser add-on page. Vault must be open and unlocked. The toolbar opens a popup with the logins for the current site. The popup shows the name and user, and it does not show the password. Choosing a login fills the page. Submitting a login form asks before saving it in Vault. The bridge listens only on a user socket under the Vault folder. `install.lyn` writes `vault.json` and removes the old `clave.json` host manifest.
+Then load `/datos/Proyectos/clave/browser` from the browser add-on page. Vault has to be running. If it is locked, the toolbar popup asks for the master password and unlocks that same Vault. The password is cleared from the popup after it is sent, and the popup does not show saved passwords.
 
-Firefox is not installed on this machine. The installed browser is Zen, which uses the same native-messaging layout.
+The popup lists the logins for the current site by name and user. Choosing a login fills the page. Sending a login asks before saving it in Vault, including pages that continue with a button instead of a form submit. If Vault is locked at that moment, the page asks you to unlock it from the Vault button and waits up to two minutes. A login saved on `accounts.google.com` also matches YouTube, Gmail, and the other Google sites.
+
+The bridge listens only on a user socket under the Vault folder. `install.lyn` writes `vault.json` and removes the old `clave.json` host manifest.
+
+Firefox is not installed on this machine. The installed browser is Zen, which uses the same native-messaging layout. A temporary add-on stays loaded until Zen closes. After a change to the extension files, reload it from the add-on debugging page. After a change to `vault.lyn`, quit Vault and start it again.
 
 ## Crypto
 
