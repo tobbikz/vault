@@ -1,0 +1,29 @@
+m/install
+i/sys
+
+/// Writes the browser native-messaging manifests for Vault.
+///   lyn install.lyn
+/// It does not start or focus the browser.
+
+f/manifest(host:S)>S{
+  ^str_join(["{\n  \"name\": \"vault\",\n  \"description\": \"Vault bridge\",\n  \"path\": \"",host,"\",\n  \"type\": \"stdio\",\n  \"allowed_extensions\": [\"vault@tobbikz\"]\n}\n"],"")
+}
+
+f/put_one(dir:S,body:S)>U/io,fs{
+  mk:=sys.mkdirs(dir)
+  wr:=write_file(str_concat(dir,"/vault.json"),body)
+  old:=str_concat(dir,"/clave.json")
+  ?file_exists(old)==true{
+    gone:=sys.unlink(old)
+  }
+}
+
+f/main()>U/io,fs{
+  host:=env_get("VAULT_HOST")
+  ?str_len(host)==0{host="/datos/Proyectos/clave/vault-host"}
+  body:=manifest(host)
+  home:=env_get("HOME")
+  put_one(str_concat(home,"/.zen/native-messaging-hosts"),body)
+  put_one(str_concat(home,"/.mozilla/native-messaging-hosts"),body)
+  print("Native host manifests written. Load the browser folder once from the add-on page.")
+}

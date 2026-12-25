@@ -1,0 +1,29 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <title>Vault</title>
+  <style>
+    body { margin: 0; width: 280px; font: 13px/1.4 sans-serif; background: #fff; color: #181818; }
+    header { padding: 10px 12px 6px; font-weight: 600; }
+    #status { padding: 0 12px 8px; color: #606060; }
+    #unlock { display: none; padding: 0 12px 12px; }
+    #unlock input { width: 100%; box-sizing: border-box; margin: 0 0 8px; padding: 6px 8px; border: 1px solid #ddd; }
+    #unlock button { border: 0; background: #181818; color: #fff; text-align: center; padding: 7px 12px; }
+    #list button { display: block; width: 100%; border: 0; border-top: 1px solid #eee; background: #fff; text-align: left; padding: 8px 12px; cursor: pointer; }
+    #list button:hover, #list button:focus { background: #181818; color: #fff; }
+    #list button span { display: block; color: #606060; }
+    #list button:hover span, #list button:focus span { color: #ddd; }
+  </style>
+</head>
+<body>
+  <header>Vault</header>
+  <div id="status">Checking Vault…</div>
+  <form id="unlock">
+    <input id="master" type="password" autocomplete="current-password" placeholder="Master password">
+    <button type="submit">Unlock</button>
+  </form>
+  <div id="list"></div>
+  <script src="popup.js"></script>
+</body>
+</html>

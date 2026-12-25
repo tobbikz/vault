@@ -1,0 +1,2820 @@
+m/vault
+i/hash
+i/link
+i/pqc
+i/sys
+i/tui
+i/verify
+
+/// Vault — terminal password vault, in Lyn.
+///   lyn vault.lyn
+///   VAULT_HOME=/tmp/vault VAULT_SMOKE=1 lyn vault.lyn
+///   VAULT_TUI=dump lyn vault.lyn
+/// The vault file is local.
+
+f/c(n:S,a:L)>I/io,ffi{^ffi_call(ffi_sym(0,n),a)}
+
+f/byte(v:I)>I{
+  ?v<0{^v+256}
+  ^v
+}
+
+f/as_path(s:S)>V[S,path]/io{
+  ?str_len(s)<2{^""}
+  ?str_slice(s,0,1)!="/"{^""}
+  ?str_contains(s,".."){^""}
+  ^verify.below("/",str_slice(s,1,str_len(s)))
+}
+
+f/env_or(a:S,b:S)>S/io{
+  v:=env_get(a)
+  ?str_len(v)>0{^v}
+  ^env_get(b)
+}
+
+f/home()>V[S,path]/io,fs{
+  d:=env_or("VAULT_HOME","CLAVE_HOME")
+  ?str_len(d)>0{^as_path(d)}
+  x:=env_get("XDG_DATA_HOME")
+  ?str_len(x)==0{
+    h:=env_get("HOME")
+    ?str_len(h)==0{h="/tmp"}
+    x=str_concat(h,"/.local/share")
+  }
+  neu:=as_path(str_concat(x,"/vault"))
+  old:=as_path(str_concat(x,"/clave"))
+  ?file_exists(verify.below(neu,"vault"))==true{^neu}
+  ?file_exists(verify.below(old,"vault"))==true{^old}
+  ^neu
+}
+
+f/vault_file(name:S)>V[S,path]/io,fs{
+  ?name=="vault"{^verify.below(home(),"vault")}
+  ^verify.below(home(),str_concat("vault-",name))
+}
+
+f/mem_of(s:S)>I/io{
+  n:=str_len(s)
+  b:=ffi_mem(n+1)
+  ?n>0{r:=c("memcpy",[b,s,n])}
+  r2:=ffi_put(b,n,1,0)
+  ^b
+}
+
+f/text_of(at:I,n:I)>S/io{
+  ?n<1{^""}
+  b:=ffi_mem(n+1)
+  r:=c("memcpy",[b,at,n])
+  z:=ffi_put(b,n,1,0)
+  s:=ffi_str(b)
+  f:=ffi_free(b)
+  ^s
+}
+
+f/wipe(at:I,n:I)>I/io{
+  ?at<1{^0}
+  r:=c("explicit_bzero",[at,n])
+  ^ffi_free(at)
+}
+
+f/same_hex(a:S,b:S)>B/io{
+  ?str_len(a)!=str_len(b){^false}
+  ?str_len(a)==0{^false}
+  x:=hash.from_hex(a)
+  y:=hash.from_hex(b)
+  ok:=mem_same(x,y,str_len(a)/2)==1
+  f:=wipe(x,str_len(a)/2)
+  f=wipe(y,str_len(b)/2)
+  ^ok
+}
+
+f/keys(pw:S,salt:I,rounds:I)>L[I]/io{
+  p:=mem_of(pw)
+  encs:=mem_of("clave-enc")
+  macs:=mem_of("clave-mac")
+  es:=ffi_mem(32)
+  ms:=ffi_mem(32)
+  r:=c("memcpy",[es,salt,16])
+  r=c("memcpy",[es+16,encs,9])
+  r=c("memcpy",[ms,salt,16])
+  r=c("memcpy",[ms+16,macs,9])
+  ek:=hash.stretch(256,p,str_len(pw),es,25,rounds)
+  mk:=hash.stretch(256,p,str_len(pw),ms,25,rounds)
+  r=wipe(p,str_len(pw)+1)
+  r=wipe(encs,10)
+  r=wipe(macs,10)
+  r=wipe(es,32)
+  r=wipe(ms,32)
+  ^[ek,mk]
+}
+
+f/mac_hex(mk:I,nonce:I,cipher:I,n:I)>S/io{
+  buf:=ffi_mem(n+12)
+  r:=c("memcpy",[buf,nonce,12])
+  ?n>0{r=c("memcpy",[buf+12,cipher,n])}
+  mac:=hash.mac(256,mk,32,buf,n+12)
+  out:=hash.hex(mac,32)
+  r=wipe(buf,n+12)
+  r=wipe(mac,32)
+  ^out
+}
+
+f/seal(plain:S,pw:S,rounds:I)>S/io{
+  salt:=pqc.random(16)
+  nonce:=pqc.random(12)
+  ks:=keys(pw,salt,rounds)
+  ek:=get(ks,0)
+  mk:=get(ks,1)
+  n:=str_len(plain)
+  data:=mem_of(plain)
+  r:=mem_chacha(ek,1,nonce,data,n)
+  mac:=mac_hex(mk,nonce,data,n)
+  out:=str_join(["CLAVE1\n",str_int(rounds),"\n",hash.hex(salt,16),"\n",hash.hex(nonce,12),"\n",mac,"\n",hash.hex(data,n),"\n"],"")
+  r=wipe(data,n+1)
+  r=wipe(ek,32)
+  r=wipe(mk,32)
+  r=wipe(salt,16)
+  r=wipe(nonce,12)
+  ^out
+}
+
+f/unseal(blob:S,pw:S)>S/io{
+  lines:=str_split(blob,"\n")
+  ?len(lines)<6{^""}
+  ?get(lines,0)!="CLAVE1"{^""}
+  ?json_ok(get(lines,1))==false{^""}
+  rounds:=json_parse(get(lines,1))
+  ?rounds<1000{^""}
+  salt:=hash.from_hex(get(lines,2))
+  nonce:=hash.from_hex(get(lines,3))
+  cipher:=hash.from_hex(get(lines,5))
+  n:=str_len(get(lines,5))/2
+  ks:=keys(pw,salt,rounds)
+  ek:=get(ks,0)
+  mk:=get(ks,1)
+  mac:=mac_hex(mk,nonce,cipher,n)
+  plain:=""
+  ?same_hex(mac,get(lines,4))==true{
+    r:=mem_chacha(ek,1,nonce,cipher,n)
+    plain=text_of(cipher,n)
+  }
+  r2:=wipe(salt,16)
+  r2=wipe(nonce,12)
+  r2=wipe(cipher,n)
+  r2=wipe(ek,32)
+  r2=wipe(mk,32)
+  ^plain
+}
+
+f/save_at(path:V[S,path],items:L[Json],pw:S)>B/io,fs{
+  mk:=sys.mkdir(home())
+  body:=json_stringify(json_parse(str_concat("{\"items\":",str_concat(json_stringify(items),"}"))))
+  ?json_ok(body)==false{^false}
+  blob:=seal(body,pw,200000)
+  bak:=sys.beside(path,".bak")
+  tmp:=sys.beside(path,".tmp")
+  ?file_exists(path)==true{
+    copied:=sys.copy_file(path,bak)
+    ?copied==true{chb:=c("chmod",[bak,384])}
+  }
+  wr:=write_file(tmp,blob)
+  ch:=c("chmod",[tmp,384])
+  ?file_exists(tmp)==false{^false}
+  ?str_find(read_file(tmp),"CLAVE1")!=0{^false}
+  moved:=sys.rename(tmp,path)
+  ?moved==false{^false}
+  ch=c("chmod",[path,384])
+  ?str_find(read_file(path),"CLAVE1")!=0{^false}
+  ^sync_push(path)
+}
+
+f/load_at(path:V[S,path],pw:S)>L[Json]/io,fs{
+  ?file_exists(path)==false{^[]}
+  plain:=unseal(read_file(path),pw)
+  ?str_len(plain)==0{^[]}
+  ?json_ok(plain)==false{^[]}
+  d:=json_parse(plain)
+  xs:=map_or(d,"items",json_parse("[]"))
+  ^xs
+}
+
+f/unlock_at(path:V[S,path],pw:S)>B/io,fs{
+  ?file_exists(path)==false{^false}
+  plain:=unseal(read_file(path),pw)
+  ?str_len(plain)==0{^false}
+  ^json_ok(plain)
+}
+
+f/text(d:Json,k:S)>S{
+  v:=map_or(d,k,"")
+  ?json_stringify(v)=="null"{^""}
+  ^v
+}
+
+f/item(name:S,user:S,pass:S,url:S,note:S,folder:S,totp:S)>Json{
+  ^item_full(name,user,pass,url,note,folder,totp,"login","","","","")
+}
+
+f/item_full(name:S,user:S,pass:S,url:S,note:S,folder:S,totp:S,kind:S,urls:S,extra:S,hist:S,attach:S)>Json{
+  raw:=str_join(["{\"name\":",jstr(name),",\"user\":",jstr(user),",\"pass\":",jstr(pass),",\"url\":",jstr(url),",\"note\":",jstr(note),",\"folder\":",jstr(folder),",\"totp\":",jstr(totp),",\"kind\":",jstr(kind),",\"urls\":",jstr(urls),",\"extra\":",jstr(extra),",\"hist\":",jstr(hist),",\"attach\":",jstr(attach),"}"],"")
+  ^json_parse(raw)
+}
+
+f/jstr(s:S)>S{
+  out:="\""
+  i:=0
+  n:=str_len(s)
+  ch:=""
+  @i<n{
+    ch=str_slice(s,i,i+1)
+    ?ch=="\\"{out=str_concat(out,"\\\\")}
+    ?ch=="\""{out=str_concat(out,"\\\"")}
+    ?ch=="\n"{out=str_concat(out,"\\n")}
+    ?ch!="\\"{
+      ?ch!="\""{
+        ?ch!="\n"{out=str_concat(out,ch)}
+      }
+    }
+    i=i+1
+  }
+  ^str_concat(out,"\"")
+}
+
+f/has(hay:S,needle:S)>B{
+  ^str_find(str_lower(hay),needle)>=0
+}
+
+f/shown(items:L[Json],q:S,folder:S)>L[I]{
+  out:=[]
+  i:=0
+  qq:=str_lower(q)
+  d:=json_parse("{}")
+  @i<len(items){
+    d=get(items,i)
+    keep:=1
+    ?str_len(folder)>0{
+      ?text(d,"folder")!=folder{keep=0}
+    }
+    ?keep==1{
+      ?str_len(qq)>0{
+        hit:=0
+        ?has(text(d,"name"),qq)==true{hit=1}
+        ?has(text(d,"user"),qq)==true{hit=1}
+        ?has(text(d,"url"),qq)==true{hit=1}
+        ?has(text(d,"note"),qq)==true{hit=1}
+        ?has(text(d,"folder"),qq)==true{hit=1}
+        ?has(text(d,"urls"),qq)==true{hit=1}
+        ?has(text(d,"extra"),qq)==true{hit=1}
+        ?has(text(d,"kind"),qq)==true{hit=1}
+        ?hit==0{keep=0}
+      }
+    }
+    ?keep==1{out=push(out,i)}
+    i=i+1
+  }
+  ^out
+}
+
+f/folders_of(items:L[Json])>L[S]{
+  out:=["All"]
+  i:=0
+  name:=""
+  seen:=0
+  j:=0
+  @i<len(items){
+    name=text(get(items,i),"folder")
+    ?str_len(name)>0{
+      seen=0
+      j=0
+      @j<len(out){
+        ?get(out,j)==name{seen=1}
+        j=j+1
+      }
+      ?seen==0{out=push(out,name)}
+    }
+    i=i+1
+  }
+  ^out
+}
+
+f/alphabet(symbols:I)>S{
+  abc:="ABCDEFGHJKLMNPQRSTUVWXYZabcdefghijkmnopqrstuvwxyz23456789"
+  ?symbols==1{abc=str_concat(abc,"!@#$%^&*-_=+")}
+  ^abc
+}
+
+f/gen_pass(n:I,symbols:I)>S/io{
+  ?n<8{n=8}
+  ?n>64{n=64}
+  abc:=alphabet(symbols)
+  raw:=pqc.random(n+16)
+  out:=""
+  i:=0
+  v:=0
+  m:=str_len(abc)
+  limit:=256-(256-m*4)
+  ?limit>256{limit=256}
+  got:=0
+  @got<n{
+    ?i>=n+16{
+      r:=wipe(raw,n+16)
+      ^gen_pass(n,symbols)
+    }
+    v=byte(ffi_get(raw,i,1))
+    i=i+1
+    ?v<m*4{
+      out=str_concat(out,str_slice(abc,v-(v/m)*m,v-(v/m)*m+1))
+      got=got+1
+    }
+  }
+  r2:=wipe(raw,n+16)
+  ^out
+}
+
+f/copy_text(s:S)>B/io{
+  packed:=hash.text64(s)
+  seq:=str_join([tui.esc(),"]52;c;",packed,tui.esc(),"\\"],"")
+  n:=sys.put(seq)
+  ^n>=0
+}
+
+f/clip_now()>S/io{
+  ^""
+}
+
+f/clip_clear_if(want:S)>B/io{
+  ?str_len(want)==0{^false}
+  ^copy_text("")
+}
+
+f/b32_val(ch:S)>I{
+  abc:="ABCDEFGHIJKLMNOPQRSTUVWXYZ234567"
+  up:=str_upper(ch)
+  k:=str_find(abc,up)
+  ^k
+}
+
+f/b32_decode(s:S)>I/io{
+  clean:=""
+  i:=0
+  ch:=""
+  @i<str_len(s){
+    ch=str_slice(s,i,i+1)
+    ?ch!=" "{
+      ?ch!="="{
+        ?ch!="\n"{clean=str_concat(clean,ch)}
+      }
+    }
+    i=i+1
+  }
+  bits:=0
+  nbits:=0
+  out:=ffi_mem(str_len(clean)+2)
+  n:=0
+  v:=0
+  i=0
+  @i<str_len(clean){
+    v=b32_val(str_slice(clean,i,i+1))
+    ?v>=0{
+      bits=bits*32+v
+      nbits=nbits+5
+      ?nbits>=8{
+        nbits=nbits-8
+        r:=ffi_put(out,n,1,(bits/(pow2(nbits)))-((bits/(pow2(nbits)))/256)*256)
+        bits=bits-(bits/(pow2(nbits)))*(pow2(nbits))
+        n=n+1
+      }
+    }
+    i=i+1
+  }
+  ^out
+}
+
+f/pow2(n:I)>I{
+  v:=1
+  i:=0
+  @i<n{
+    v=v*2
+    i=i+1
+  }
+  ^v
+}
+
+f/b32_len(s:S)>I{
+  clean:=0
+  i:=0
+  ch:=""
+  @i<str_len(s){
+    ch=str_slice(s,i,i+1)
+    ?b32_val(ch)>=0{clean=clean+1}
+    i=i+1
+  }
+  ^clean*5/8
+}
+
+f/totp_secret(raw:S)>S{
+  k:=str_find(str_lower(raw),"secret=")
+  ?k<0{^raw}
+  rest:=str_slice(raw,k+7,str_len(raw))
+  amp:=str_find(rest,"&")
+  ?amp>=0{rest=str_slice(rest,0,amp)}
+  ^rest
+}
+
+f/totp_at(raw:S,when:I)>S/io{
+  secret:=totp_secret(raw)
+  ?str_len(secret)==0{^""}
+  keyn:=b32_len(secret)
+  ?keyn<1{^""}
+  key:=b32_decode(secret)
+  counter:=when/30
+  msg:=ffi_mem(8)
+  i:=7
+  v:=counter
+  @i>=0{
+    r:=ffi_put(msg,i,1,v-v/256*256)
+    v=v/256
+    i=i-1
+  }
+  mac:=hash.mac(1,key,keyn,msg,8)
+  off:=byte(ffi_get(mac,19,1))
+  off=off-off/16*16
+  b0:=byte(ffi_get(mac,off,1))
+  b1:=byte(ffi_get(mac,off+1,1))
+  b2:=byte(ffi_get(mac,off+2,1))
+  b3:=byte(ffi_get(mac,off+3,1))
+  b0=b0-b0/128*128
+  num:=b0*16777216+b1*65536+b2*256+b3
+  code:=num-num/1000000*1000000
+  out:=str_int(code)
+  @str_len(out)<6{out=str_concat("0",out)}
+  w1:=wipe(key,keyn)
+  w2:=wipe(mac,20)
+  w3:=ffi_free(msg)
+  ^out
+}
+
+f/vault_names()>L[S]/io,fs{
+  mk:=sys.mkdir(home())
+  ?file_exists(home())==false{^[]}
+  names:=sys.names_in(home())
+  out:=[]
+  i:=0
+  n:=""
+  @i<len(names){
+    n=get(names,i)
+    ?n=="vault"{out=push(out,"vault")}
+    ?str_find(n,"vault-")==0{
+      ?str_find(n,".")<0{out=push(out,str_slice(n,6,str_len(n)))}
+    }
+    i=i+1
+  }
+  ^out
+}
+
+f/good_name(s:S)>B{
+  ?str_len(s)<1{^false}
+  ?str_len(s)>24{^false}
+  i:=0
+  ch:=""
+  abc:="abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789-_"
+  @i<str_len(s){
+    ch=str_slice(s,i,i+1)
+    ?str_find(abc,ch)<0{^false}
+    i=i+1
+  }
+  ^true
+}
+
+
+f/hex2(v:I)>S{
+  d:="0123456789ABCDEF"
+  ^str_concat(str_slice(d,v/16,v/16+1),str_slice(d,v-(v/16)*16,v-(v/16)*16+1))
+}
+
+f/urlenc(s:S)>S/io{
+  abc:="ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_.~"
+  out:=""
+  i:=0
+  ch:=""
+  b:=mem_of(s)
+  v:=0
+  @i<str_len(s){
+    ch=str_slice(s,i,i+1)
+    ?str_find(abc,ch)>=0{out=str_concat(out,ch)}
+    ?str_find(abc,ch)<0{
+      v=byte(ffi_get(b,i,1))
+      out=str_concat(out,str_concat("%",hex2(v)))
+    }
+    i=i+1
+  }
+  r:=ffi_free(b)
+  ^out
+}
+
+f/hex_mem(h:S)>I/io{^hash.from_hex(h)}
+
+f/sbox()>I/io{
+  ^hex_mem("637c777bf26b6fc53001672bfed7ab76ca82c97dfa5947f0add4a2af9ca472c0b7fd9326363ff7cc34a5e5f171d8311504c723c31896059a071280e2eb27b27509832c1a1b6e5aa0523bd6b329e32f8453d100ed20fcb15b6acbbe394a4c58cfd0efaafb434d338545f9027f503c9fa851a3408f929d38f5bcb6da2110fff3d2cd0c13ec5f974417c4a77e3d645d197360814fdc222a908846eeb814de5e0bdbe0323a0a4906245cc2d3ac629195e479e7c8376d8dd54ea96c56f4ea657aae08ba78252e1ca6b4c6e8dd741f4bbd8b8a703eb5664803f60e613557b986c11d9ee1f8981169d98e949b1e87e9ce5528df8ca1890dbfe6426841992d0fb054bb16")
+}
+
+f/isbox()>I/io{
+  ^hex_mem("52096ad53036a538bf40a39e81f3d7fb7ce339829b2fff87348e4344c4dee9cb547b9432a6c2233dee4c950b42fac34e082ea16628d924b2765ba2496d8bd12572f8f66486689816d4a45ccc5d65b6926c704850fdedb9da5e154657a78d9d8490d8ab008cbcd30af7e45805b8b34506d02c1e8fca3f0f02c1afbd0301138a6b3a9111414f67dcea97f2cfcef0b4e67396ac7422e7ad3585e2f937e81c75df6e47f11a711d29c5896fb7620eaa18be1bfc563e4bc6d279209adbc0fe78cd5af41fdda8338807c731b11210592780ec5f60517fa919b54a0d2de57a9f93c99cefa0e03b4dae2af5b0c8ebbb3c83539961172b047eba77d626e169146355210c7d")
+}
+
+f/xor8(a:I,b:I)>I{
+  out:=0
+  bit:=1
+  i:=0
+  aa:=a
+  bb:=b
+  @i<8{
+    ?((aa-(aa/2)*2)!=(bb-(bb/2)*2)){out=out+bit}
+    aa=aa/2
+    bb=bb/2
+    bit=bit*2
+    i=i+1
+  }
+  ^out
+}
+
+f/xtime(v:I)>I{
+  hi:=v/128
+  v=v*2
+  ?v>255{v=v-256}
+  ?hi==1{v=xor8(v,27)}
+  ^v
+}
+
+f/aes_key(key:I,klen:I)>I/io{
+  sb:=sbox()
+  nk:=klen/4
+  nr:=nk+6
+  out:=ffi_mem(16*(nr+1)+16)
+  r:=c("memcpy",[out,key,klen])
+  i:=nk
+  t0:=0
+  t1:=0
+  t2:=0
+  t3:=0
+  rcon:=1
+  tmp:=0
+  @i<4*(nr+1){
+    t0=byte(ffi_get(out,(i-1)*4,1))
+    t1=byte(ffi_get(out,(i-1)*4+1,1))
+    t2=byte(ffi_get(out,(i-1)*4+2,1))
+    t3=byte(ffi_get(out,(i-1)*4+3,1))
+    ?i-(i/nk)*nk==0{
+      tmp=t0
+      t0=xor8(byte(ffi_get(sb,t1,1)),rcon)
+      t1=byte(ffi_get(sb,t2,1))
+      t2=byte(ffi_get(sb,t3,1))
+      t3=byte(ffi_get(sb,tmp,1))
+      rcon=xtime(rcon)
+    }
+    ?nk>6{
+      ?i-(i/nk)*nk==4{
+        t0=byte(ffi_get(sb,t0,1))
+        t1=byte(ffi_get(sb,t1,1))
+        t2=byte(ffi_get(sb,t2,1))
+        t3=byte(ffi_get(sb,t3,1))
+      }
+    }
+    r=ffi_put(out,i*4,1,xor8(byte(ffi_get(out,(i-nk)*4,1)),t0))
+    r=ffi_put(out,i*4+1,1,xor8(byte(ffi_get(out,(i-nk)*4+1,1)),t1))
+    r=ffi_put(out,i*4+2,1,xor8(byte(ffi_get(out,(i-nk)*4+2,1)),t2))
+    r=ffi_put(out,i*4+3,1,xor8(byte(ffi_get(out,(i-nk)*4+3,1)),t3))
+    i=i+1
+  }
+  r=ffi_free(sb)
+  ^out
+}
+
+f/aes_add(st:I,rk:I,round:I)>I/io{
+  i:=0
+  @i<16{
+    r:=ffi_put(st,i,1,xor8(byte(ffi_get(st,i,1)),byte(ffi_get(rk,round*16+i,1))))
+    i=i+1
+  }
+  ^0
+}
+
+f/aes_enc(rk:I,nr:I,block:I)>I/io{
+  sb:=sbox()
+  st:=ffi_mem(16)
+  r:=c("memcpy",[st,block,16])
+  r=aes_add(st,rk,0)
+  round:=1
+  t:=ffi_mem(16)
+  a0:=0
+  a1:=0
+  a2:=0
+  a3:=0
+  @round<nr+1{
+    i:=0
+    @i<16{
+      r=ffi_put(st,i,1,byte(ffi_get(sb,byte(ffi_get(st,i,1)),1)))
+      i=i+1
+    }
+    r=c("memcpy",[t,st,16])
+    r=ffi_put(st,1,1,byte(ffi_get(t,5,1)))
+    r=ffi_put(st,5,1,byte(ffi_get(t,9,1)))
+    r=ffi_put(st,9,1,byte(ffi_get(t,13,1)))
+    r=ffi_put(st,13,1,byte(ffi_get(t,1,1)))
+    r=ffi_put(st,2,1,byte(ffi_get(t,10,1)))
+    r=ffi_put(st,6,1,byte(ffi_get(t,14,1)))
+    r=ffi_put(st,10,1,byte(ffi_get(t,2,1)))
+    r=ffi_put(st,14,1,byte(ffi_get(t,6,1)))
+    r=ffi_put(st,3,1,byte(ffi_get(t,15,1)))
+    r=ffi_put(st,7,1,byte(ffi_get(t,3,1)))
+    r=ffi_put(st,11,1,byte(ffi_get(t,7,1)))
+    r=ffi_put(st,15,1,byte(ffi_get(t,11,1)))
+    ?round<nr{
+      c0:=0
+      @c0<4{
+        a0=byte(ffi_get(st,c0*4,1))
+        a1=byte(ffi_get(st,c0*4+1,1))
+        a2=byte(ffi_get(st,c0*4+2,1))
+        a3=byte(ffi_get(st,c0*4+3,1))
+        r=ffi_put(st,c0*4,1,xor8(xor8(xtime(a0),xor8(xtime(a1),a1)),xor8(a2,a3)))
+        r=ffi_put(st,c0*4+1,1,xor8(xor8(a0,xtime(a1)),xor8(xor8(xtime(a2),a2),a3)))
+        r=ffi_put(st,c0*4+2,1,xor8(xor8(a0,a1),xor8(xtime(a2),xor8(xtime(a3),a3))))
+        r=ffi_put(st,c0*4+3,1,xor8(xor8(xor8(xtime(a0),a0),a1),xor8(a2,xtime(a3))))
+        c0=c0+1
+      }
+    }
+    r=aes_add(st,rk,round)
+    round=round+1
+  }
+  r=c("memcpy",[block,st,16])
+  r=ffi_free(st)
+  r=ffi_free(t)
+  r=ffi_free(sb)
+  ^0
+}
+
+f/mul8(a:I,b:I)>I{
+  p:=0
+  i:=0
+  @i<8{
+    ?b-(b/2)*2==1{p=xor8(p,a)}
+    hi:=a/128
+    a=a*2
+    ?a>255{a=a-256}
+    ?hi==1{a=xor8(a,27)}
+    b=b/2
+    i=i+1
+  }
+  ^p
+}
+
+f/aes_dec(rk:I,nr:I,block:I)>I/io{
+  sb:=isbox()
+  st:=ffi_mem(16)
+  r:=c("memcpy",[st,block,16])
+  r=aes_add(st,rk,nr)
+  round:=nr-1
+  t:=ffi_mem(16)
+  a0:=0
+  a1:=0
+  a2:=0
+  a3:=0
+  @round>=0{
+    r=c("memcpy",[t,st,16])
+    r=ffi_put(st,1,1,byte(ffi_get(t,13,1)))
+    r=ffi_put(st,5,1,byte(ffi_get(t,1,1)))
+    r=ffi_put(st,9,1,byte(ffi_get(t,5,1)))
+    r=ffi_put(st,13,1,byte(ffi_get(t,9,1)))
+    r=ffi_put(st,2,1,byte(ffi_get(t,10,1)))
+    r=ffi_put(st,6,1,byte(ffi_get(t,14,1)))
+    r=ffi_put(st,10,1,byte(ffi_get(t,2,1)))
+    r=ffi_put(st,14,1,byte(ffi_get(t,6,1)))
+    r=ffi_put(st,3,1,byte(ffi_get(t,7,1)))
+    r=ffi_put(st,7,1,byte(ffi_get(t,11,1)))
+    r=ffi_put(st,11,1,byte(ffi_get(t,15,1)))
+    r=ffi_put(st,15,1,byte(ffi_get(t,3,1)))
+    i:=0
+    @i<16{
+      r=ffi_put(st,i,1,byte(ffi_get(sb,byte(ffi_get(st,i,1)),1)))
+      i=i+1
+    }
+    r=aes_add(st,rk,round)
+    ?round>0{
+      c0:=0
+      @c0<4{
+        a0=byte(ffi_get(st,c0*4,1))
+        a1=byte(ffi_get(st,c0*4+1,1))
+        a2=byte(ffi_get(st,c0*4+2,1))
+        a3=byte(ffi_get(st,c0*4+3,1))
+        r=ffi_put(st,c0*4,1,xor8(xor8(mul8(a0,14),mul8(a1,11)),xor8(mul8(a2,13),mul8(a3,9))))
+        r=ffi_put(st,c0*4+1,1,xor8(xor8(mul8(a0,9),mul8(a1,14)),xor8(mul8(a2,11),mul8(a3,13))))
+        r=ffi_put(st,c0*4+2,1,xor8(xor8(mul8(a0,13),mul8(a1,9)),xor8(mul8(a2,14),mul8(a3,11))))
+        r=ffi_put(st,c0*4+3,1,xor8(xor8(mul8(a0,11),mul8(a1,13)),xor8(mul8(a2,9),mul8(a3,14))))
+        c0=c0+1
+      }
+    }
+    round=round-1
+  }
+  r=c("memcpy",[block,st,16])
+  r=ffi_free(st)
+  r=ffi_free(t)
+  r=ffi_free(sb)
+  ^0
+}
+
+f/cbc_dec(key:I,iv:I,data:I,n:I)>L[I]/io{
+  ?n<16{^[0,0]}
+  ?n-(n/16)*16!=0{^[0,0]}
+  rk:=aes_key(key,32)
+  out:=ffi_mem(n+1)
+  prev:=ffi_mem(16)
+  blk:=ffi_mem(16)
+  r:=c("memcpy",[prev,iv,16])
+  i:=0
+  @i<n{
+    r=c("memcpy",[blk,data+i,16])
+    r=aes_dec(rk,14,blk)
+    j:=0
+    @j<16{
+      r=ffi_put(out,i+j,1,xor8(byte(ffi_get(blk,j,1)),byte(ffi_get(prev,j,1))))
+      j=j+1
+    }
+    r=c("memcpy",[prev,data+i,16])
+    i=i+16
+  }
+  pad:=byte(ffi_get(out,n-1,1))
+  ?pad<1{pad=0}
+  ?pad>16{pad=0}
+  r=ffi_free(rk)
+  r=ffi_free(prev)
+  r=ffi_free(blk)
+  ^[out,n-pad]
+}
+
+f/cbc_enc(key:I,iv:I,data:I,n:I)>L[I]/io{
+  pad:=16-(n-(n/16)*16)
+  ?pad==0{pad=16}
+  total:=n+pad
+  raw:=ffi_mem(total)
+  r:=0
+  ?n>0{r=c("memcpy",[raw,data,n])}
+  i:=0
+  @i<pad{
+    r=ffi_put(raw,n+i,1,pad)
+    i=i+1
+  }
+  rk:=aes_key(key,32)
+  out:=ffi_mem(total)
+  prev:=ffi_mem(16)
+  blk:=ffi_mem(16)
+  r=c("memcpy",[prev,iv,16])
+  i=0
+  @i<total{
+    j:=0
+    @j<16{
+      r=ffi_put(blk,j,1,xor8(byte(ffi_get(raw,i+j,1)),byte(ffi_get(prev,j,1))))
+      j=j+1
+    }
+    r=aes_enc(rk,14,blk)
+    r=c("memcpy",[out+i,blk,16])
+    r=c("memcpy",[prev,blk,16])
+    i=i+16
+  }
+  r=ffi_free(raw)
+  r=ffi_free(rk)
+  r=ffi_free(prev)
+  r=ffi_free(blk)
+  ^[out,total]
+}
+
+f/hkdf_expand(prk:I,info:S)>I/io{
+  msg:=ffi_mem(str_len(info)+1)
+  r:=c("memcpy",[msg,info,str_len(info)])
+  r=ffi_put(msg,str_len(info),1,1)
+  mac:=hash.mac(256,prk,32,msg,str_len(info)+1)
+  r=ffi_free(msg)
+  ^mac
+}
+
+f/b64_mem(s:S)>L[I]/io{^hash.from64(s)}
+
+f/split_once(s:S,sep:S)>L[S]{
+  k:=str_find(s,sep)
+  ?k<0{^[s,""]}
+  ^[str_slice(s,0,k),str_slice(s,k+str_len(sep),str_len(s))]
+}
+
+
+
+f/sync_file()>V[S,path]/io,fs{^verify.below(home(),"syncdir")}
+
+f/sync_dir()>V[S,path]/io,fs{
+  ?file_exists(sync_file())==false{^""}
+  ^as_path(read_file(sync_file()))
+}
+
+f/sync_push(path:V[S,path])>B/io,fs{
+  dir:=sync_dir()
+  ?str_len(dir)==0{^true}
+  mk:=sys.mkdirs(dir)
+  dest:=verify.below(dir,sys.base(path))
+  ^sys.copy_file(path,dest)
+}
+
+f/mtime(path:V[S,path])>I/io{
+  info:=sys.look(path,true)
+  ^get(info,2)
+}
+
+f/sync_pull(path:V[S,path])>B/io,fs{
+  dir:=sync_dir()
+  ?str_len(dir)==0{^false}
+  src:=verify.below(dir,sys.base(path))
+  ?file_exists(src)==false{^false}
+  /// A missing local vault can be opened from the sync copy. An existing vault is merged after unlock.
+  ?file_exists(path)==false{^sys.copy_file(src,path)}
+  ^false
+}
+
+f/flat(s:S)>S{
+  out:=""
+  i:=0
+  ch:=""
+  @i<str_len(s){
+    ch=str_slice(s,i,i+1)
+    ?ch=="\n"{out=str_concat(out," | ")}
+    ?ch!="\n"{out=str_concat(out,ch)}
+    i=i+1
+  }
+  ^out
+}
+
+f/unflat(s:S)>S{
+  out:=""
+  i:=0
+  took:=0
+  @i<str_len(s){
+    took=0
+    ?i+3<=str_len(s){
+      ?str_slice(s,i,i+3)==" | "{
+        out=str_concat(out,"\n")
+        i=i+3
+        took=1
+      }
+    }
+    ?took==0{
+      out=str_concat(out,str_slice(s,i,i+1))
+      i=i+1
+    }
+  }
+  ^out
+}
+
+f/blank()>L[S]{^["","","","","","","","",""]}
+
+f/same_item(a:Json,b:Json)>B{
+  ?text(a,"name")!=text(b,"name"){^false}
+  ?text(a,"user")!=text(b,"user"){^false}
+  ?text(a,"pass")!=text(b,"pass"){^false}
+  ?text(a,"url")!=text(b,"url"){^false}
+  ?text(a,"note")!=text(b,"note"){^false}
+  ?text(a,"folder")!=text(b,"folder"){^false}
+  ?text(a,"totp")!=text(b,"totp"){^false}
+  ?text(a,"kind")!=text(b,"kind"){^false}
+  ?text(a,"urls")!=text(b,"urls"){^false}
+  ?text(a,"extra")!=text(b,"extra"){^false}
+  ?text(a,"hist")!=text(b,"hist"){^false}
+  ?text(a,"attach")!=text(b,"attach"){^false}
+  ^true
+}
+
+f/find_at(items:L[Json],name:S,user:S,folder:S)>I{
+  i:=0
+  d:=json_parse("{}")
+  @i<len(items){
+    d=get(items,i)
+    ?text(d,"name")==name{
+      ?text(d,"user")==user{
+        ?text(d,"folder")==folder{^i}
+      }
+    }
+    i=i+1
+  }
+  ^0-1
+}
+
+f/merge_items(local:L[Json],remote:L[Json])>L[Json]{
+  out:=local
+  i:=0
+  d:=json_parse("{}")
+  at:=0
+  alt:=""
+  @i<len(remote){
+    d=get(remote,i)
+    at=find_at(out,text(d,"name"),text(d,"user"),text(d,"folder"))
+    ?at<0{out=push(out,d)}
+    ?at>=0{
+      ?same_item(get(out,at),d)==false{
+        alt=str_concat(text(d,"name")," (sync)")
+        ?find_at(out,alt,text(d,"user"),text(d,"folder"))<0{
+          out=push(out,item_full(alt,text(d,"user"),text(d,"pass"),text(d,"url"),text(d,"note"),text(d,"folder"),text(d,"totp"),text(d,"kind"),text(d,"urls"),text(d,"extra"),text(d,"hist"),text(d,"attach")))
+        }
+      }
+    }
+    i=i+1
+  }
+  ^out
+}
+
+f/merge_sync(path:V[S,path],items:L[Json],pw:S)>L[Json]/io,fs{
+  dir:=sync_dir()
+  ?str_len(dir)==0{^items}
+  src:=verify.below(dir,sys.base(path))
+  ?file_exists(src)==false{^items}
+  ?unlock_at(src,pw)==false{^items}
+  ^merge_items(items,load_at(src,pw))
+}
+
+f/attach_rows(s:S)>Json{
+  ?json_ok(s)==false{^json_parse("[]")}
+  rows:=json_parse(s)
+  ?json_stringify(rows)=="null"{^json_parse("[]")}
+  ^rows
+}
+
+f/attach_name(row:Json)>S{
+  n:=text(row,"name")
+  ?str_len(n)==0{n=text(row,"fileName")}
+  ?str_find(n,"/")>=0{n=sys.base(n)}
+  ?n==".."{n=""}
+  ?n=="."{n=""}
+  ^n
+}
+
+f/attach_data(row:Json)>S{
+  d:=text(row,"data")
+  ?str_len(d)==0{d=text(row,"body")}
+  ^d
+}
+
+f/attach_names(s:S)>S{
+  rows:=attach_rows(s)
+  out:=""
+  i:=0
+  n:=""
+  @i<len(rows){
+    n=attach_name(get(rows,i))
+    ?str_len(n)>0{
+      ?str_len(out)>0{out=str_concat(out,", ")}
+      out=str_concat(out,n)
+    }
+    i=i+1
+  }
+  ^out
+}
+
+f/write_mem(path:V[S,path],at:I,n:I)>B/io,fs{
+  fd:=sys.create(path,0)
+  ?fd<0{^false}
+  ?n>0{wrote:=sys.write(fd,at,n)}
+  shut:=sys.close(fd)
+  ch:=c("chmod",[path,384])
+  ^file_exists(path)
+}
+
+f/extract_to(item:Json,dir:V[S,path])>I/io,fs{
+  mk:=sys.mkdirs(dir)
+  rows:=attach_rows(text(item,"attach"))
+  i:=0
+  n:=0
+  name:=""
+  data:=""
+  raw:=[0,0]
+  dest:=""
+  @i<len(rows){
+    name=attach_name(get(rows,i))
+    data=attach_data(get(rows,i))
+    ?str_len(name)>0{
+      ?str_len(data)>0{
+        raw=hash.from64(data)
+        dest=verify.below(dir,name)
+        ?write_mem(dest,get(raw,0),get(raw,1))==true{n=n+1}
+        freed:=ffi_free(get(raw,0))
+      }
+    }
+    i=i+1
+  }
+  ^n
+}
+
+f/host_of(url:S)>S{
+  s:=str_lower(url)
+  cut:=str_find(s,"://")
+  ?cut>=0{s=str_slice(s,cut+3,str_len(s))}
+  cut=str_find(s,"/")
+  ?cut>=0{s=str_slice(s,0,cut)}
+  cut=str_find(s,"?")
+  ?cut>=0{s=str_slice(s,0,cut)}
+  cut=str_find(s,"#")
+  ?cut>=0{s=str_slice(s,0,cut)}
+  cut=str_find(s,":")
+  ?cut>=0{s=str_slice(s,0,cut)}
+  ^s
+}
+
+f/ends(s:S,tail:S)>B{
+  n:=str_len(s)
+  m:=str_len(tail)
+  ?n<m{^false}
+  ^str_slice(s,n-m,n)==tail
+}
+
+f/google_site(host:S)>B{
+  ?host=="accounts.google.com"{^true}
+  ?host=="youtube.com"{^true}
+  ?host=="youtu.be"{^true}
+  ?host=="google.com"{^true}
+  ?host=="gmail.com"{^true}
+  ?ends(host,".google.com")==true{^true}
+  ?ends(host,".youtube.com")==true{^true}
+  ?ends(host,".gmail.com")==true{^true}
+  ^false
+}
+
+f/host_hit(saved:S,page:S)>B{
+  ?str_len(saved)<1{^false}
+  ?saved==page{^true}
+  ?google_site(saved)==true{
+    ?google_site(page)==true{^true}
+  }
+  ^false
+}
+
+f/url_hit(item:Json,page:S)>B{
+  host:=host_of(page)
+  ?str_len(host)<1{^false}
+  ?host_hit(host_of(text(item,"url")),host)==true{^true}
+  lines:=str_split(text(item,"urls"),"\n")
+  i:=0
+  @i<len(lines){
+    ?host_hit(host_of(get(lines,i)),host)==true{^true}
+    i=i+1
+  }
+  ^false
+}
+
+f/find_url(items:L[Json],page:S)>I{
+  i:=0
+  @i<len(items){
+    ?url_hit(get(items,i),page)==true{^i}
+    i=i+1
+  }
+  ^0-1
+}
+
+
+f/sock_path()>V[S,path]/io,fs{^verify.below(home(),"sock")}
+
+f/sock_read(fd:I)>S/io{
+  room:=65536
+  b:=ffi_mem(room+2)
+  n:=0
+  go:=1
+  k:=0
+  @go==1{
+    ?link.wait(fd,0-1,300)==false{go=0}
+    ?go==1{
+      ?n+4096>room{go=0}
+      ?n+4096<=room{
+        k=c("read",[fd,b+n,4096])
+        ?k<=0{go=0}
+        ?k>0{n=n+k}
+      }
+    }
+  }
+  z:=ffi_put(b,n,1,0)
+  s:=ffi_str(b)
+  f:=ffi_free(b)
+  ^s
+}
+
+f/sock_reply(fd:I,s:S)>U/io{
+  n:=str_len(s)
+  b:=mem_of(s)
+  sent:=link.send(fd,b,n)
+  f:=ffi_free(b)
+}
+
+f/bridge(req:S,items:L[Json],ready:B,path:S,pw:S)>L/io,fs{
+  bad:="{\"ok\":false,\"error\":\"bad request\"}"
+  ?json_ok(req)==false{^[bad,items,""]}
+  d:=json_parse(req)
+  op:=text(d,"op")
+  ?op=="ping"{
+    ?ready==false{^["{\"ok\":false,\"error\":\"unlock Vault\"}",items,""]}
+    ^["{\"ok\":true,\"unlocked\":true}",items,""]
+  }
+  ?op=="unlock"{
+    ?ready==true{^["{\"ok\":true,\"unlocked\":true}",items,""]}
+    pass:=text(d,"pass")
+    ?str_len(pass)==0{^["{\"ok\":false,\"error\":\"password is required\"}",items,""]}
+    ?unlock_at(path,pass)==false{^["{\"ok\":false,\"error\":\"wrong password\"}",items,""]}
+    items=load_at(path,pass)
+    items=merge_sync(path,items,pass)
+    kept:=save_at(path,items,pass)
+    ?kept==false{^["{\"ok\":false,\"error\":\"could not save the vault\"}",items,"could not save the vault"]}
+    ^["{\"ok\":true,\"unlocked\":true}",items,"unlocked from the browser","1",pass]
+  }
+    ?ready==false{^["{\"ok\":false,\"error\":\"unlock Vault\"}",items,""]}
+  ?op=="matches"{
+    page:=text(d,"url")
+    rows:="["
+    n:=0
+    i:=0
+    @i<len(items){
+      ?url_hit(get(items,i),page)==true{
+        ?n>0{rows=str_concat(rows,",")}
+        rows=str_concat(rows,str_join(["{\"name\":",jstr(text(get(items,i),"name")),",\"user\":",jstr(text(get(items,i),"user")),"}"],""))
+        n=n+1
+      }
+      i=i+1
+    }
+    rows=str_concat(rows,"]")
+    ^[str_concat("{\"ok\":true,\"items\":",str_concat(rows,"}")),items,""]
+  }
+  ?op=="fill"{
+    at:=find_url(items,text(d,"url"))
+    want:=text(d,"user")
+    ?str_len(want)>0{
+      at=0-1
+      i:=0
+      @i<len(items){
+        ?url_hit(get(items,i),text(d,"url"))==true{
+          ?text(get(items,i),"user")==want{at=i}
+        }
+        i=i+1
+      }
+    }
+    ?at<0{^["{\"ok\":false,\"error\":\"no entry for this site\"}",items,""]}
+    one:=get(items,at)
+    code:=totp_at(text(one,"totp"),sys.now())
+    reply:=str_join(["{\"ok\":true,\"name\":",jstr(text(one,"name")),",\"user\":",jstr(text(one,"user")),",\"pass\":",jstr(text(one,"pass")),",\"totp\":",jstr(code),"}"],"")
+    ^[reply,items,"browser filled a login"]
+  }
+  ?op=="save"{
+    page:=text(d,"url")
+    user:=text(d,"user")
+    pass:=text(d,"pass")
+    ?str_len(pass)==0{^["{\"ok\":false,\"error\":\"password is required\"}",items,""]}
+    name:=text(d,"name")
+    ?str_len(name)==0{name=host_of(page)}
+    ?str_len(name)==0{name="browser"}
+    at2:=0-1
+    i:=0
+    @i<len(items){
+      ?text(get(items,i),"user")==user{
+        ?url_hit(get(items,i),page)==true{at2=i}
+      }
+      i=i+1
+    }
+    made:=item(name,user,pass,page,"saved from the browser","","")
+    ?at2<0{items=push(items,made)}
+    ?at2>=0{
+      old:=get(items,at2)
+      made=item_full(text(old,"name"),user,pass,text(old,"url"),text(old,"note"),text(old,"folder"),text(old,"totp"),text(old,"kind"),text(old,"urls"),text(old,"extra"),text(old,"hist"),text(old,"attach"))
+      items=list_set(items,at2,made)
+    }
+    saved:=save_at(path,items,pw)
+    ?saved==false{^["{\"ok\":false,\"error\":\"could not save the vault\"}",items,"could not save the vault"]}
+    ^["{\"ok\":true}",items,"saved a login from the browser"]
+  }
+  ^[bad,items,""]
+}
+
+f/already(items:L[Json],name:S,user:S,folder:S)>B{
+  i:=0
+  d:=json_parse("{}")
+  @i<len(items){
+    d=get(items,i)
+    ?text(d,"name")==name{
+      ?text(d,"user")==user{
+        ?text(d,"folder")==folder{^true}
+      }
+    }
+    i=i+1
+  }
+  ^false
+}
+
+
+f/e()>S/io{
+  b:=ffi_mem(2)
+  r:=ffi_put(b,0,1,27)
+  s:=ffi_str(b)
+  f:=ffi_free(b)
+  ^s
+}
+
+f/ink(r:I,g:I,b:I,s:S)>S/io{
+  a:=str_concat(e(),str_concat("[38;2;",str_concat(str_int(r),str_concat(";",str_concat(str_int(g),str_concat(";",str_concat(str_int(b),"m")))))))
+  ^str_concat(a,str_concat(s,str_concat(e(),"[0m")))
+}
+
+f/paper(br:I,bg:I,bb:I,fr:I,fg:I,fb:I,s:S)>S/io{
+  a:=str_concat(e(),str_concat("[48;2;",str_concat(str_int(br),str_concat(";",str_concat(str_int(bg),str_concat(";",str_concat(str_int(bb),"m")))))))
+  a=str_concat(a,str_concat(e(),str_concat("[38;2;",str_concat(str_int(fr),str_concat(";",str_concat(str_int(fg),str_concat(";",str_concat(str_int(fb),"m"))))))))
+  ^str_concat(a,str_concat(s,str_concat(e(),"[0m")))
+}
+
+f/rep(s:S,n:I)>S{
+  out:=""
+  i:=0
+  @i<n{
+    out=str_concat(out,s)
+    i=i+1
+  }
+  ^out
+}
+
+f/width(s:S)>I/io{
+  n:=str_len(s)
+  b:=ffi_mem(n+1)
+  r:=c("memcpy",[b,s,n])
+  i:=0
+  w:=0
+  v:=0
+  @i<n{
+    v=byte(ffi_get(b,i,1))
+    ?v<128{w=w+1}
+    ?v>=192{w=w+1}
+    i=i+1
+  }
+  r=ffi_free(b)
+  ^w
+}
+
+f/fit(s:S,w:I)>S/io{
+  ?w<1{^""}
+  cut:=s
+  @width(cut)>w{
+    ?str_len(cut)<2{cut=""}
+    ?str_len(cut)>=2{cut=str_slice(cut,0,str_len(cut)-1)}
+  }
+  ^str_concat(cut,rep(" ",w-width(cut)))
+}
+
+f/tty_cols()>I/io,ffi{
+  cols:=tui.cols()
+  ?cols<40{^80}
+  ^cols
+}
+
+f/tty_rows()>I/io,ffi{
+  rows:=tui.rows()
+  ?rows<12{^24}
+  ^rows
+}
+
+f/bit_off(v:I,bit:I)>I{
+  ?((v/bit)-(v/bit/2)*2)==1{^v-bit}
+  ^v
+}
+
+f/term_raw(saved:I)>I/io,ffi{
+  r:=ffi_int(ffi_sym(0,"ioctl"),[0,21505,saved])
+  raw:=ffi_mem(60)
+  r=c("memcpy",[raw,saved,60])
+  fl:=ffi_get(raw,12,4)
+  fl=bit_off(fl,32768)
+  fl=bit_off(fl,8)
+  fl=bit_off(fl,2)
+  fl=bit_off(fl,1)
+  r=ffi_put(raw,12,4,fl)
+  inf:=ffi_get(raw,0,4)
+  inf=bit_off(inf,1024)
+  inf=bit_off(inf,256)
+  r=ffi_put(raw,0,4,inf)
+  r=ffi_put(raw,22,1,0)
+  r=ffi_put(raw,23,1,0)
+  r=ffi_int(ffi_sym(0,"ioctl"),[0,21506,raw])
+  ^ffi_free(raw)
+}
+
+f/term_restore(saved:I)>I/io,ffi{
+  ^ffi_int(ffi_sym(0,"ioctl"),[0,21506,saved])
+}
+
+f/bg()>S/io{^paper(14,16,20,226,224,214,"")}
+
+f/row(cols:I,s:S)>S/io{
+  ^str_concat(paper(14,16,20,226,224,214,fit(s,cols)),"\r\n")
+}
+
+f/paint(cols:I,s:S,fr:I,fg:I,fb:I)>S/io{
+  ^str_concat(paper(14,16,20,fr,fg,fb,fit(s,cols)),"\r\n")
+}
+
+f/stars(n:I)>S{^rep("*",n)}
+
+f/enter(b:I)>B{
+  ?b==13{^true}
+  ?b==10{^true}
+  ^false
+}
+
+f/bs(b:I)>B{
+  ?b==127{^true}
+  ?b==8{^true}
+  ^false
+}
+
+f/esc(b0:I,b1:I)>B{
+  ?b0!=27{^false}
+  ?b1==91{^false}
+  ^true
+}
+
+f/utf_need(b:I)>I{
+  ?b<128{^1}
+  ?b<224{^2}
+  ?b<240{^3}
+  ^4
+}
+
+f/prev_at(s:S,at:I)>I/io,ffi{
+  ?at<1{^0}
+  at=at-1
+  b:=0
+  @at>0{
+    ch:=str_slice(s,at,at+1)
+    ?str_len(ch)==0{^at}
+    mem:=ffi_mem(2)
+    r:=ffi_call(ffi_sym(0,"memcpy"),[mem,ch,1])
+    b=byte(ffi_get(mem,0,1))
+    r=ffi_free(mem)
+    ?b<128{^at}
+    ?b>=192{^at}
+    at=at-1
+  }
+  ^0
+}
+
+f/next_at(s:S,at:I)>I/io{
+  ?at>=str_len(s){^str_len(s)}
+  ^at+utf_need(byte_at(s,at))
+}
+
+f/byte_at(s:S,at:I)>I/io{
+  ?at<0{^0}
+  ?at>=str_len(s){^0}
+  ch:=str_slice(s,at,at+1)
+  mem:=ffi_mem(2)
+  r:=c("memcpy",[mem,ch,1])
+  v:=byte(ffi_get(mem,0,1))
+  r=ffi_free(mem)
+  ^v
+}
+
+f/glyph_of(pending:L[I])>S/io{
+  ?len(pending)<1{^""}
+  b0:=get(pending,0)
+  need:=utf_need(b0)
+  ?len(pending)<need{^""}
+  out:=""
+  i:=0
+  @i<need{
+    out=str_concat(out,ch_of_byte(get(pending,i)))
+    i=i+1
+  }
+  ^out
+}
+
+f/ch_of_byte(b:I)>S/io{
+  mem:=ffi_mem(2)
+  r:=ffi_put(mem,0,1,b)
+  s:=text_of(mem,1)
+  f:=ffi_free(mem)
+  ^s
+}
+
+f/typed(b:I)>B{
+  ?b>=32{
+    ?b<127{^true}
+  }
+  ?b>=128{^true}
+  ^false
+}
+
+f/ch_of(buf:I,b:I)>S/io{
+  r:=ffi_put(buf,0,1,b)
+  ^text_of(buf,1)
+}
+
+f/ins(s:S,at:I,ch:S)>S{
+  ?at<0{at=0}
+  ?at>str_len(s){at=str_len(s)}
+  ^str_concat(str_slice(s,0,at),str_concat(ch,str_slice(s,at,str_len(s))))
+}
+
+f/cut_at(s:S,at:I)>S{
+  ?at<1{^s}
+  ?at>str_len(s){at=str_len(s)}
+  ^str_concat(str_slice(s,0,at-1),str_slice(s,at,str_len(s)))
+}
+
+f/with_caret(s:S,at:I,hide:I)>S{
+  shown:=s
+  ?hide==1{shown=stars(str_len(s))}
+  ?at<0{at=0}
+  ?at>str_len(shown){at=str_len(shown)}
+  ^str_concat(str_slice(shown,0,at),str_concat("|",str_slice(shown,at,str_len(shown))))
+}
+
+f/scroll_top(sel:I,top:I,vis:I)>I{
+  ?vis<1{^0}
+  ?sel<top{top=sel}
+  ?sel>=top+vis{top=sel-vis+1}
+  ?top<0{top=0}
+  ^top
+}
+
+f/idle_ms()>I/io{
+  raw:=env_or("VAULT_IDLE_MS","CLAVE_IDLE_MS")
+  ?str_len(raw)==0{^120000}
+  ?json_ok(raw)==false{^120000}
+  n:=json_parse(raw)
+  ?n<200{^200}
+  ^n
+}
+
+f/clip_ms()>I/io{
+  raw:=env_or("VAULT_CLIP_MS","CLAVE_CLIP_MS")
+  ?str_len(raw)==0{^30000}
+  ?json_ok(raw)==false{^30000}
+  n:=json_parse(raw)
+  ?n<200{^200}
+  ^n
+}
+
+f/tone(fr:I,fg:I,fb:I,br:I,bgc:I,bb:I)>Style{
+  ^tui.style(tui.rgb(fr,fg,fb),tui.rgb(br,bgc,bb))
+}
+
+f/folder_n(items:L[Json],name:S)>I{
+  ?name=="All"{^len(items)}
+  n:=0
+  i:=0
+  @i<len(items){
+    ?text(get(items,i),"folder")==name{n=n+1}
+    i=i+1
+  }
+  ^n
+}
+
+f/mid_box(cols:I,rows:I,w:I,h:I)>Rect{
+  ?w>cols-4{w=cols-4}
+  ?h>rows-8{h=rows-8}
+  ?w<20{w=20}
+  ?h<5{h=5}
+  x:=(cols-w)/2
+  y:=4+(rows-8-h)/2
+  ?y<4{y=4}
+  ^tui.rect(x,y,w,h)
+}
+
+f/card_text(buf:Buf,area:Rect,title:S,line:S,hint:S,ink:Style,edge:Style,dim:Style)>Buf/io,ffi{
+  buf=tui.block_round(buf,area,title,edge)
+  inner:=tui.margin(area,2,1)
+  ?inner.h>0{buf=tui.paragraph(buf,tui.rect(inner.x,inner.y,inner.w,1),line,ink,0)}
+  ?inner.h>1{buf=tui.paragraph(buf,tui.rect(inner.x,inner.y+1,inner.w,1),hint,dim,0)}
+  ^buf
+}
+
+f/frame(cols:I,rows:I,mode:S,items:L[Json],ids:L[I],sel:I,q:S,status:S,secret:S,reveal:I,draft:L[S],field:I,caret:I,folder:S,folders:L[S],fold:I,vault:S,vaults:L[S],vsel:I,top:I,gen_len:I,gen_sym:I,when:I)>Buf/io,ffi{
+  area:=tui.rect(0,0,cols,rows)
+  buf:=tui.buffer(area)
+  ink:=tone(24,24,24,255,255,255)
+  dim:=tone(96,96,96,255,255,255)
+  edge:=tone(48,48,48,255,255,255)
+  hot:=tone(0,0,0,255,255,255)
+  on:=tone(255,255,255,24,24,24)
+  buf=tui.fill_rect(buf,area,ink)
+  parts:=tui.vertical(area,[tui.length(3),tui.fill(1),tui.length(3)])
+  head:=get(parts,0)
+  body:=get(parts,1)
+  stat:=get(parts,2)
+  buf=tui.block_round(buf,head,"VAULT",edge)
+  listing:=0
+  ?mode=="list"{listing=1}
+  ?mode=="search"{listing=1}
+  head_in:=tui.margin(head,2,1)
+  meta:=mode
+  ?listing==1{
+    meta=str_concat(vault,str_concat("    unlocked    ",str_concat(str_int(len(ids))," shown")))
+    ?len(items)!=len(ids){meta=str_concat(meta,str_concat("    ",str_concat(str_int(len(items))," total")))}
+  }
+  ?mode=="unlock"{meta="locked"}
+  ?mode=="create"{meta="new vault"}
+  ?listing==1{
+    ?cols<72{buf=tui.tabs(buf,head_in,folders,fold,dim,hot)}
+    ?cols>=72{buf=tui.paragraph(buf,head_in,meta,dim,0)}
+  }
+  ?listing==0{buf=tui.paragraph(buf,head_in,meta,dim,0)}
+  d:=json_parse("{}")
+  i:=0
+  line:=""
+  ?listing==1{
+    cons:=[tui.fill(1)]
+    ?cols>=72{cons=[tui.length(22),tui.fill(1)]}
+    ?cols>=104{cons=[tui.length(22),tui.fill(1),tui.length(32)]}
+    cols_r:=tui.horizontal_gap(body,cons,1)
+    entries:=get(cols_r,0)
+    detail:=tui.rect(0,0,0,0)
+    ?len(cols_r)>1{
+      ?cols>=72{entries=get(cols_r,1)}
+    }
+    ?len(cols_r)>2{detail=get(cols_r,2)}
+    ?cols>=72{
+      side:=get(cols_r,0)
+      buf=tui.block_round(buf,side,"folders",edge)
+      fin:=tui.margin(side,1,1)
+      shown_folders:=[]
+      fi:=0
+      @fi<len(folders){
+        shown_folders=push(shown_folders,str_concat(get(folders,fi),str_concat("  ",str_int(folder_n(items,get(folders,fi))))))
+        fi=fi+1
+      }
+      ?fin.w>1{
+        buf=tui.list_mark(buf,fin,shown_folders,tui.list_state(fold,0),dim,on,"›")
+      }
+    }
+    buf=tui.block_round(buf,entries,"entries",edge)
+    ein:=tui.margin(entries,1,1)
+    find:="Search    /    name, user, or URL"
+    ?str_len(q)>0{find=str_concat("Search    ",q)}
+    ?mode=="search"{find=str_concat("Search    ",with_caret(q,str_len(q),0))}
+    find_ink:=dim
+    ?mode=="search"{find_ink=hot}
+    ?ein.h>0{buf=tui.paragraph(buf,tui.rect(ein.x,ein.y,ein.w,1),find,find_ink,0)}
+    table_h:=ein.h-2
+    ?table_h<1{table_h=1}
+    table_w:=ein.w
+    vis:=table_h-1
+    ?vis<1{vis=1}
+    start:=scroll_top(sel,top,vis)
+    rows_e:=[]
+    i=0
+    @i<len(ids){
+      d=get(items,get(ids,i))
+      rows_e=push(rows_e,str_concat(text(d,"name"),str_concat("\t",str_concat(text(d,"user"),str_concat("\t",text(d,"url"))))))
+      i=i+1
+    }
+    name_w:=22
+    user_w:=16
+    ?ein.w<48{
+      name_w=14
+      user_w=10
+    }
+    ?len(ids)>vis{
+      table_w=ein.w-2
+      ?table_w<8{table_w=ein.w}
+    }
+    ?len(ids)>0{
+      ?ein.h>2{
+        buf=tui.table_mark(buf,tui.rect(ein.x,ein.y+2,table_w,table_h),rows_e,[tui.length(name_w),tui.length(user_w),tui.fill(1)],tui.table_state(sel,start),"name\tuser\turl","","›",ink,on)
+      }
+    }
+    ?len(ids)>vis{
+      ?ein.h>2{buf=tui.scrollbar(buf,tui.rect(ein.x+ein.w-1,ein.y+2,1,table_h),start,len(ids),edge)}
+    }
+    ?len(ids)==0{
+      empty_y:=ein.y+2
+      ?ein.h>8{empty_y=ein.y+(ein.h/2)-2}
+      empty_txt:="No entries yet\n\na    add an entry\n/    search"
+      ?str_len(q)>0{empty_txt="No entries match this search\n\nesc    clear the search"}
+      ?ein.h>4{buf=tui.paragraph(buf,tui.rect(ein.x,empty_y,ein.w,6),empty_txt,dim,1)}
+    }
+    ?detail.w>4{
+      buf=tui.block_round(buf,detail,"entry",edge)
+      din:=tui.margin(detail,1,1)
+      ?len(ids)==0{
+        detail_txt:="Nothing selected\n\nAdd an entry and its\nuser, password, and\ncode appear here."
+        ?len(items)>0{detail_txt="Nothing selected\n\nenter   open\nc       copy password\nu       copy user\nw       copy URL"}
+        ?din.h>1{buf=tui.paragraph(buf,tui.rect(din.x,din.y,din.w,din.h),detail_txt,dim,0)}
+      }
+      ?len(ids)>0{
+        ?sel<0{sel=0}
+        ?sel>=len(ids){sel=len(ids)-1}
+        d=get(items,get(ids,sel))
+        pass:=stars(str_len(text(d,"pass")))
+        ?reveal==1{pass=text(d,"pass")}
+        fields:=[
+          text(d,"name"),
+          str_concat("user      ",text(d,"user")),
+          str_concat("password  ",pass),
+          str_concat("url       ",text(d,"url")),
+          str_concat("folder    ",text(d,"folder"))
+        ]
+        fi:=0
+        @fi<len(fields){
+          ?fi<din.h{buf=tui.paragraph(buf,tui.rect(din.x,din.y+fi,din.w,1),get(fields,fi),ink,0)}
+          fi=fi+1
+        }
+        code:=totp_at(text(d,"totp"),when)
+        lefts:=30-(when-when/30*30)
+        ?str_len(code)>0{
+          ?din.h>6{buf=tui.paragraph(buf,tui.rect(din.x,din.y+5,din.w,1),str_concat("code      ",code),hot,0)}
+          ?din.h>7{buf=tui.gauge_label(buf,tui.rect(din.x,din.y+6,din.w,1),lefts*100/30,str_concat(str_int(lefts),"s"),ink)}
+        }
+        ?str_len(code)==0{
+          ?din.h>6{buf=tui.paragraph(buf,tui.rect(din.x,din.y+5,din.w,1),"code      none",dim,0)}
+        }
+        ?din.h>9{buf=tui.paragraph(buf,tui.rect(din.x,din.y+8,din.w,3),"enter open\nc copy password\nr reveal",dim,0)}
+      }
+    }
+  }
+  ?mode=="vaults"{
+    buf=tui.block_round(buf,body,"vaults",edge)
+    vin:=tui.margin(body,1,1)
+    buf=tui.list_mark(buf,vin,vaults,tui.list_state(vsel,0),ink,on,"›")
+    ?len(vaults)==0{
+      ?vin.h>0{buf=tui.paragraph(buf,tui.rect(vin.x,vin.y,vin.w,1),"no vault yet",dim,0)}
+    }
+  }
+  ?mode=="view"{
+    ?len(ids)>0{
+      d=get(items,get(ids,sel))
+      buf=tui.block_round(buf,body,text(d,"name"),edge)
+      view_in:=tui.margin(body,2,1)
+      pass:=stars(str_len(text(d,"pass")))
+      ?reveal==1{pass=text(d,"pass")}
+      view_rows:=[
+        str_concat("user\t",text(d,"user")),
+        str_concat("pass\t",pass),
+        str_concat("url\t",text(d,"url")),
+        str_concat("folder\t",text(d,"folder")),
+        str_concat("note\t",text(d,"note"))
+      ]
+      ?str_len(text(d,"kind"))>0{view_rows=push(view_rows,str_concat("kind\t",text(d,"kind")))}
+      ?str_len(text(d,"urls"))>0{view_rows=push(view_rows,str_concat("urls\t",text(d,"urls")))}
+      ?str_len(text(d,"extra"))>0{view_rows=push(view_rows,str_concat("extra\t",text(d,"extra")))}
+      ?str_len(text(d,"attach"))>0{
+        names:=attach_names(text(d,"attach"))
+        ?str_len(names)==0{names="yes"}
+        view_rows=push(view_rows,str_concat("attach\t",names))
+      }
+      ?reveal==1{
+        ?str_len(text(d,"hist"))>0{view_rows=push(view_rows,str_concat("hist\t",text(d,"hist")))}
+      }
+      code:=totp_at(text(d,"totp"),when)
+      lefts:=30-(when-when/30*30)
+      ?str_len(code)>0{view_rows=push(view_rows,str_concat("totp\t",str_concat(code,str_concat("  ",str_concat(str_int(lefts),"s")))))}
+      ?str_len(code)==0{view_rows=push(view_rows,"totp\tnone")}
+      buf=tui.table_mark(buf,view_in,view_rows,[tui.length(10),tui.fill(1)],tui.table_state(0-1,0),"","","",ink,on)
+      ?str_len(code)>0{
+        ?view_in.h>len(view_rows)+2{buf=tui.gauge_label(buf,tui.rect(view_in.x,view_in.y+len(view_rows)+1,view_in.w,1),lefts*100/30,str_concat(str_int(lefts),"s"),edge)}
+      }
+    }
+  }
+  ?mode=="edit"{
+    buf=tui.block_round(buf,body,"edit",edge)
+    edit_in:=tui.margin(body,1,1)
+    labels:=["name","user","pass","url","note","folder","totp","urls","extra"]
+    edit_rows:=[]
+    i=0
+    @i<9{
+      line=str_concat(get(labels,i),str_concat("\t",get(draft,i)))
+      ?i==2{
+        ?reveal==0{line=str_concat("pass\t",stars(str_len(get(draft,i))))}
+      }
+      ?i==field{
+        hide:=0
+        ?i==2{
+          ?reveal==0{hide=1}
+        }
+        line=str_concat(get(labels,i),str_concat("\t",with_caret(get(draft,i),caret,hide)))
+      }
+      edit_rows=push(edit_rows,line)
+      i=i+1
+    }
+    buf=tui.table_mark(buf,edit_in,edit_rows,[tui.length(10),tui.fill(1)],tui.table_state(field,0),"field\tvalue","","›",ink,on)
+  }
+  prompt:=0
+  title:=""
+  hint:="enter continues    esc back"
+  shown_line:=""
+  ?mode=="unlock"{
+    prompt=1
+    title="VAULT"
+    hint="enter unlock"
+    shown_line=str_concat("Master password   ",stars(str_len(secret)))
+  }
+  ?mode=="create"{
+    prompt=1
+    title="new vault"
+    hint="enter continues"
+    shown_line=str_concat("master password   ",stars(str_len(secret)))
+  }
+  ?mode=="confirm"{
+    prompt=1
+    title="confirm"
+    shown_line=str_concat("again   ",stars(str_len(secret)))
+  }
+  ?mode=="newvault"{
+    prompt=1
+    title="new vault"
+    shown_line=with_caret(secret,str_len(secret),0)
+  }
+  ?mode=="rekey"{
+    prompt=1
+    title="new master password"
+    shown_line=stars(str_len(secret))
+  }
+  ?mode=="rekey2"{
+    prompt=1
+    title="confirm master password"
+    shown_line=stars(str_len(secret))
+  }
+  ?mode=="export"{
+    prompt=1
+    title="export"
+    shown_line=with_caret(secret,str_len(secret),0)
+  }
+  ?mode=="sync"{
+    prompt=1
+    title="sync folder"
+    shown_line=with_caret(secret,str_len(secret),0)
+  }
+  ?mode=="attach"{
+    prompt=1
+    title="attach"
+    shown_line=with_caret(secret,str_len(secret),0)
+  }
+  ?mode=="extract"{
+    prompt=1
+    title="save attachments"
+    shown_line=with_caret(secret,str_len(secret),0)
+  }
+  ?mode=="delete"{
+    prompt=1
+    title="delete"
+    hint="y yes    n no"
+    shown_line="delete this entry?"
+  }
+  ?mode=="restore"{
+    prompt=1
+    title="restore"
+    hint="y yes    n no"
+    shown_line="restore vault.bak?"
+  }
+  ?mode=="gen"{
+    prompt=1
+    title="generator"
+    hint="left right length    s symbols    enter writes"
+    sym:="off"
+    ?gen_sym==1{sym="on"}
+    shown_line=str_concat("length ",str_concat(str_int(gen_len),str_concat("    symbols ",sym)))
+  }
+  ?prompt==1{
+    box:=mid_box(cols,rows,52,6)
+    buf=card_text(buf,box,title,shown_line,hint,ink,edge,dim)
+    ?mode=="gen"{
+      gin:=tui.margin(box,2,1)
+      ?gin.h>3{buf=tui.gauge(buf,tui.rect(gin.x,gin.y+3,gin.w,1),gen_len*100/64,edge)}
+    }
+  }
+  keys:="a add   / search   enter open   c copy   l lock   q quit"
+  ?mode=="search"{keys="type to search    enter done    esc clear"}
+  ?mode=="view"{keys="c password   u user   t code   r reveal   e edit   d delete   esc back"}
+  ?mode=="edit"{keys="tab field   arrows cursor   ctrl-g generator   enter save   esc cancel"}
+  ?mode=="unlock"{keys="type the master password    enter unlock"}
+  ?mode=="create"{keys="choose a master password    enter continues"}
+  foot:=keys
+  ?str_len(status)>0{foot=str_concat(status,str_concat("    ",keys))}
+  ?mode=="unlock"{
+    ?str_len(status)>0{foot=status}
+  }
+  buf=tui.block_round(buf,stat,"status",edge)
+  buf=tui.paragraph(buf,tui.margin(stat,2,1),foot,dim,0)
+  ^buf
+}
+
+f/dump_ui()>U/io,ffi{
+  cols:=104
+  rows:=28
+  cw:=env_get("VAULT_COLS")
+  rh:=env_get("VAULT_ROWS")
+  ?json_ok(cw)==true{cols=json_parse(cw)}
+  ?json_ok(rh)==true{rows=json_parse(rh)}
+  ?cols<40{cols=40}
+  ?rows<12{rows=12}
+  items:=[
+    item("Mail","ada","demo-one","https://mail.test","","Work","GEZDGNBVGY3TQOJQGEZDGNBVGY3TQOJQ"),
+    item("Bank","ada","demo-two","https://bank.test","","Money","")
+  ]
+  ids:=[0,1]
+  folders:=["All","Money","Work"]
+  lock_buf:=frame(cols,rows,"unlock",[],[],0,"","","",0,[],0,0,"",["All"],0,"vault",["vault"],0,0,20,0,0)
+  print(tui.plain(lock_buf))
+  print("---")
+  filled:=frame(cols,rows,"list",items,ids,0,"","unlocked","",0,[],0,0,"",folders,0,"vault",["vault"],0,0,20,0,1700000000)
+  print(tui.plain(filled))
+  print("---")
+  empty:=frame(cols,rows,"list",[],[],0,"","unlocked","",0,[],0,0,"",["All"],0,"vault",["vault"],0,0,20,0,0)
+  print(tui.plain(empty))
+  tui.drop(lock_buf)
+  tui.drop(filled)
+  tui.drop(empty)
+}
+
+f/smoke()>U/io,fs{
+  pw:="smoke-master"
+  items:=[item("Mail","ada","secret-one","https://mail.test","recovery phrase","Work","GEZDGNBVGY3TQOJQGEZDGNBVGY3TQOJQ")]
+  path:=vault_file("vault")
+  ok:=save_at(path,items,pw)
+  ?ok==false{
+    print("SMOKE save failed")
+    exit(1)
+  }
+  ok=save_at(path,items,pw)
+  ?file_exists(sys.beside(path,".bak"))==false{
+    print("SMOKE backup missing")
+    exit(1)
+  }
+  ?str_find(read_file(sys.beside(path,".bak")),"CLAVE1")!=0{
+    print("SMOKE backup unreadable")
+    exit(1)
+  }
+  ?unlock_at(path,"wrong-password")==true{
+    print("SMOKE wrong password opened the vault")
+    exit(1)
+  }
+  got:=load_at(path,pw)
+  ?len(got)!=1{
+    print("SMOKE load failed")
+    exit(1)
+  }
+  ?text(get(got,0),"pass")!="secret-one"{
+    print("SMOKE decrypt failed")
+    exit(1)
+  }
+  ids:=shown(got,"phrase","")
+  ?len(ids)!=1{
+    print("SMOKE note search failed")
+    exit(1)
+  }
+  ids=shown(got,"","Work")
+  ?len(ids)!=1{
+    print("SMOKE folder filter failed")
+    exit(1)
+  }
+  ?totp_at("GEZDGNBVGY3TQOJQGEZDGNBVGY3TQOJQ",59)!="287082"{
+    print("SMOKE totp failed")
+    exit(1)
+  }
+  g:=gen_pass(24,1)
+  ?str_len(g)!=24{
+    print("SMOKE generator length failed")
+    exit(1)
+  }
+  aes_k:=hash.from_hex("000102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f")
+  aes_iv:=hash.from_hex("101112131415161718191a1b1c1d1e1f")
+  aes_p:=mem_of("vault-aes")
+  aes_e:=cbc_enc(aes_k,aes_iv,aes_p,9)
+  aes_d:=cbc_dec(aes_k,aes_iv,get(aes_e,0),get(aes_e,1))
+  ?text_of(get(aes_d,0),get(aes_d,1))!="vault-aes"{
+    print("SMOKE aes cbc failed")
+    exit(1)
+  }
+  merged:=merge_items(got,[item("Mail","ada","secret-two","https://mail.test","","Work","")])
+  ?len(merged)!=2{
+    print("SMOKE merge conflict failed")
+    exit(1)
+  }
+  ?text(get(merged,1),"name")!="Mail (sync)"{
+    print("SMOKE merge name failed")
+    exit(1)
+  }
+  again:=merge_items(got,[get(got,0)])
+  ?len(again)!=1{
+    print("SMOKE merge same failed")
+    exit(1)
+  }
+  side:=verify.below(home(),"side")
+  ok=save_at(side,got,pw)
+  syncdir:=verify.below(home(),"sync")
+  mk:=sys.mkdirs(syncdir)
+  wr:=write_file(sync_file(),syncdir)
+  copied_side:=sys.copy_file(side,verify.below(syncdir,"vault"))
+  got=push(got,item("Disk","zoe","secret-disk","https://disk.test","","Home",""))
+  ok=save_at(path,got,pw)
+  copied_side=sys.copy_file(side,verify.below(syncdir,"vault"))
+  got=merge_sync(path,load_at(path,pw),pw)
+  ?len(got)!=2{
+    print("SMOKE sync merge failed")
+    exit(1)
+  }
+  ok=save_at(path,got,pw)
+  ?unflat(flat("one\ntwo"))!="one\ntwo"{
+    print("SMOKE flat fields failed")
+    exit(1)
+  }
+  print("SMOKE ok")
+}
+
+f/main()>U/io,fs,ffi,net{
+  ?env_or("VAULT_SMOKE","CLAVE_SMOKE")=="1"{
+    smoke()
+    exit(0)
+  }
+  ?env_get("VAULT_TUI")=="dump"{
+    dump_ui()
+    exit(0)
+  }
+  ?env_or("VAULT_COUNT","CLAVE_COUNT")=="1"{
+    got:=load_at(vault_file("vault"),env_or("VAULT_PW","CLAVE_PW"))
+    print(str_int(len(got)))
+    want:=env_or("VAULT_HAS","CLAVE_HAS")
+    ?str_len(want)>0{
+      hit:=0
+      i:=0
+      @i<len(got){
+        ?text(get(got,i),"name")==want{hit=1}
+        ?str_find(text(get(got,i),"urls"),want)>=0{hit=1}
+        ?str_find(text(get(got,i),"extra"),want)>=0{hit=1}
+        i=i+1
+      }
+      ?hit==0{exit(1)}
+    }
+    exit(0)
+  }
+  tty:=ffi_int(ffi_sym(0,"isatty"),[1])==1
+  ?tty==false{
+    print("Vault needs a terminal.")
+    exit(1)
+  }
+  saved:=ffi_mem(60)
+  r0:=tui.raw(saved)
+  w0:=sys.put(tui.enter())
+  cols:=tty_cols()
+  rows:=tty_rows()
+  vaults:=vault_names()
+  vault:="vault"
+  path:=vault_file(vault)
+  mode:="unlock"
+  ?len(vaults)==0{mode="create"}
+  ?len(vaults)>1{mode="vaults"}
+  ?len(vaults)==1{
+    vault=get(vaults,0)
+    path=vault_file(vault)
+  }
+  pulled:=sync_pull(path)
+  ?pulled==true{vaults=vault_names()}
+  made:=sys.mkdirs(home())
+  sock:=link.listen_at(sock_path())
+  prev:=tui.buffer(tui.rect(0,0,0,0))
+  items:=[]
+  ids:=[]
+  sel:=0
+  q:=""
+  status:=""
+  secret:=""
+  first:=""
+  reveal:=0
+  draft:=blank()
+  field:=0
+  caret:=0
+  edit_at:=0-1
+  pw:=""
+  folder:=""
+  folders:=["All"]
+  fold:=0
+  vsel:=0
+  top:=0
+  gen_len:=20
+  gen_sym:=0
+  clip:=""
+  clip_at:=0
+  last:=now_ms()
+  running:=1
+  buf:=ffi_mem(64)
+  keyn:=0
+  b0:=0
+  b1:=0
+  b2:=0
+  pending:=[]
+  used:=0
+  ki:=0
+  more:=[]
+  extra:=0
+  unlocked:=0
+  @running==1{
+    cols=tty_cols()
+    rows=tty_rows()
+    folders=folders_of(items)
+    ?fold>=len(folders){fold=len(folders)-1}
+    ?fold<0{fold=0}
+    folder=""
+    ?fold>0{folder=get(folders,fold)}
+    ids=shown(items,q,folder)
+    ?sel>=len(ids){sel=len(ids)-1}
+    ?sel<0{sel=0}
+    vis:=tty_rows()-5
+    ?vis<4{vis=4}
+    top=scroll_top(sel,top,vis)
+    unlocked=0
+    ?mode=="list"{unlocked=1}
+    ?mode=="search"{unlocked=1}
+    ?mode=="view"{unlocked=1}
+    ?mode=="edit"{unlocked=1}
+    ?mode=="gen"{unlocked=1}
+    ?mode=="delete"{unlocked=1}
+    ?mode=="rekey"{unlocked=1}
+    ?mode=="rekey2"{unlocked=1}
+    ?mode=="attach"{unlocked=1}
+    ?mode=="extract"{unlocked=1}
+    ?mode=="export"{unlocked=1}
+    ?mode=="sync"{unlocked=1}
+    ?mode=="restore"{unlocked=1}
+    ?unlocked==1{
+      ?now_ms()-last>idle_ms(){
+        items=[]
+        ids=[]
+        pw=""
+        q=""
+        sel=0
+        reveal=0
+        secret=""
+        draft=blank()
+        first=""
+        ?str_len(clip)>0{cleared:=clip_clear_if(clip)}
+        clip=""
+        mode="unlock"
+        status="locked after idle"
+        unlocked=0
+      }
+    }
+    ?str_len(clip)>0{
+      ?now_ms()-clip_at>clip_ms(){
+        cleared2:=clip_clear_if(clip)
+        clip=""
+      }
+    }
+    drawn:=frame(cols,rows,mode,items,ids,sel,q,status,secret,reveal,draft,field,caret,folder,folders,fold,vault,vaults,vsel,top,gen_len,gen_sym,sys.now())
+    w1:=sys.put(tui.diff(prev,drawn))
+    tui.drop(prev)
+    prev=drawn
+    ?len(pending)==0{
+      woke:=false
+      ?sock>=0{woke=link.wait(sock,0,250)}
+      ?sock<0{woke=link.wait(0,0-1,250)}
+      ?sock>=0{
+        ?link.wait(sock,0-1,0)==true{
+          client:=link.accept(sock)
+          ?client>=0{
+            req:=sock_read(client)
+            ans:=bridge(req,items,unlocked==1,path,pw)
+            items=get(ans,1)
+            ?str_len(get(ans,2))>0{status=get(ans,2)}
+            ?len(ans)>4{
+              ?get(ans,3)=="1"{
+                pw=get(ans,4)
+                mode="list"
+                secret=""
+                last=now_ms()
+              }
+            }
+            sock_reply(client,get(ans,0))
+            hung:=link.hang_up(client)
+          }
+        }
+      }
+      ?link.wait(0,0-1,0)==true{
+        ev:=tui.take()
+        ?ev.kind==0{running=0}
+        ?ev.kind==4{
+          ?mode=="unlock"{secret=str_concat(secret,ev.ch)}
+          ?mode=="create"{secret=str_concat(secret,ev.ch)}
+          ?mode=="confirm"{secret=str_concat(secret,ev.ch)}
+          ?mode=="newvault"{secret=str_concat(secret,ev.ch)}
+          ?mode=="search"{q=str_concat(q,ev.ch)}
+          ?mode=="rekey"{secret=str_concat(secret,ev.ch)}
+          ?mode=="rekey2"{secret=str_concat(secret,ev.ch)}
+          ?mode=="export"{secret=str_concat(secret,ev.ch)}
+          ?mode=="sync"{secret=str_concat(secret,ev.ch)}
+          ?mode=="attach"{secret=str_concat(secret,ev.ch)}
+          ?mode=="extract"{secret=str_concat(secret,ev.ch)}
+          ?mode=="edit"{
+            draft=list_set(draft,field,str_concat(get(draft,field),ev.ch))
+            caret=str_len(get(draft,field))
+          }
+        }
+        ?ev.kind==1{
+          keys:=tui.key_bytes(ev)
+          ki=0
+          @ki<len(keys){
+            pending=push(pending,get(keys,ki))
+            ki=ki+1
+          }
+        }
+      }
+    }
+    ?len(pending)>0{
+      ?get(pending,0)>=192{
+        ?len(pending)<utf_need(get(pending,0)){
+          ?link.wait(0,0-1,40)==true{
+            extra=c("read",[0,buf,32])
+            ki=0
+            @ki<extra{
+              pending=push(pending,byte(ffi_get(buf,ki,1)))
+              ki=ki+1
+            }
+          }
+        }
+      }
+    }
+    ?len(pending)>0{
+      ?len(pending)>=utf_need(get(pending,0)){
+      ?running==1{
+        last=now_ms()
+        b0=get(pending,0)
+        b1=0
+        b2=0
+        used=utf_need(b0)
+        ?b0<128{used=1}
+        glyph:=glyph_of(pending)
+        ?b0==27{
+          ?len(pending)==1{
+            ?link.wait(0,0-1,40)==true{
+              extra=c("read",[0,buf,32])
+              ki=0
+              @ki<extra{
+                pending=push(pending,byte(ffi_get(buf,ki,1)))
+                ki=ki+1
+              }
+            }
+          }
+          ?len(pending)>1{b1=get(pending,1)}
+          ?len(pending)>2{b2=get(pending,2)}
+          ?b1==91{
+            ?len(pending)>2{used=3}
+          }
+        }
+        ?b0>=192{used=utf_need(b0)}
+        pending=list_slice(pending,used,len(pending))
+        ?b0==3{running=0}
+        was:=mode
+        ?was=="unlock"{
+          ?enter(b0)==true{
+            ?unlock_at(path,secret)==true{
+              pw=secret
+              items=load_at(path,pw)
+              items=merge_sync(path,items,pw)
+              kept:=save_at(path,items,pw)
+              secret=""
+              mode="list"
+              status="unlocked"
+              ?kept==false{status="unlocked, but the vault did not save"}
+            }
+            ?unlock_at(path,secret)==false{
+              ?mode=="unlock"{
+                secret=""
+                status="wrong password"
+              }
+            }
+          }
+          ?bs(b0)==true{
+            ?str_len(secret)>0{secret=str_slice(secret,0,prev_at(secret,str_len(secret)))}
+          }
+          ?typed(b0)==true{secret=str_concat(secret,glyph)}
+          ?esc(b0,b1)==true{running=0}
+          ?str_len(secret)==0{
+            ?b0==107{
+              mode="restore"
+              status=""
+            }
+            ?b0==118{
+              vaults=vault_names()
+              mode="vaults"
+              status=""
+            }
+          }
+        }
+        ?was=="vaults"{
+          ?esc(b0,b1)==true{running=0}
+          ?b0==110{
+            secret=""
+            mode="newvault"
+            status="letters, digits, dash"
+          }
+          ?enter(b0)==true{
+            ?len(vaults)>0{
+              vault=get(vaults,vsel)
+              path=vault_file(vault)
+              secret=""
+              mode="unlock"
+              status=""
+            }
+          }
+          ?b0==27{
+            ?b1==91{
+              ?b2==65{?vsel>0{vsel=vsel-1}}
+              ?b2==66{?vsel+1<len(vaults){vsel=vsel+1}}
+            }
+          }
+        }
+        ?was=="newvault"{
+          ?enter(b0)==true{
+            ?good_name(secret)==false{status="use letters, digits, dash"}
+            ?good_name(secret)==true{
+              vault=secret
+              ?vault=="vault"{path=vault_file("vault")}
+              ?vault!="vault"{path=vault_file(vault)}
+              secret=""
+              mode="create"
+              status=""
+            }
+          }
+          ?bs(b0)==true{
+            ?str_len(secret)>0{secret=str_slice(secret,0,prev_at(secret,str_len(secret)))}
+          }
+          ?typed(b0)==true{secret=str_concat(secret,glyph)}
+          ?esc(b0,b1)==true{
+            secret=""
+            mode="vaults"
+            status=""
+          }
+        }
+        ?was=="create"{
+          ?enter(b0)==true{
+            ?str_len(secret)<8{
+              status="use at least 8 characters"
+              secret=""
+            }
+            ?str_len(secret)>=8{
+              first=secret
+              secret=""
+              mode="confirm"
+              status=""
+            }
+          }
+          ?bs(b0)==true{
+            ?str_len(secret)>0{secret=str_slice(secret,0,prev_at(secret,str_len(secret)))}
+          }
+          ?typed(b0)==true{secret=str_concat(secret,glyph)}
+          ?esc(b0,b1)==true{running=0}
+        }
+        ?was=="confirm"{
+          ?enter(b0)==true{
+            ?secret==first{
+              pw=secret
+              items=[]
+              saved_ok:=save_at(path,items,pw)
+              secret=""
+              first=""
+              mode="list"
+              status="vault created"
+              ?saved_ok==false{status="could not save the vault"}
+            }
+            ?secret!=first{
+              secret=""
+              first=""
+              mode="create"
+              status="passwords did not match"
+            }
+          }
+          ?bs(b0)==true{
+            ?str_len(secret)>0{secret=str_slice(secret,0,prev_at(secret,str_len(secret)))}
+          }
+          ?typed(b0)==true{secret=str_concat(secret,glyph)}
+          ?esc(b0,b1)==true{running=0}
+        }
+        locked_now:=0
+        ?was=="list"{locked_now=1}
+        ?was=="search"{locked_now=1}
+        ?was=="view"{locked_now=1}
+        ?was=="delete"{locked_now=1}
+        ?b0==108{
+          ?locked_now==1{
+            items=[]
+            ids=[]
+            pw=""
+            q=""
+            first=""
+            sel=0
+            reveal=0
+            ?str_len(clip)>0{cleared3:=clip_clear_if(clip)}
+            clip=""
+            mode="unlock"
+            status="locked"
+          }
+        }
+        ?b0==12{
+          ?was=="edit"{locked_now=1}
+          ?was=="gen"{locked_now=1}
+          ?was=="rekey"{locked_now=1}
+          ?was=="rekey2"{locked_now=1}
+          ?locked_now==1{
+            ?mode!="unlock"{
+              items=[]
+              ids=[]
+              pw=""
+              q=""
+              sel=0
+              reveal=0
+              secret=""
+              draft=blank()
+              ?str_len(clip)>0{cleared4:=clip_clear_if(clip)}
+              clip=""
+              mode="unlock"
+              status="locked"
+            }
+          }
+        }
+        ?was=="list"{
+          ?mode=="list"{
+            ?b0==113{running=0}
+            ?b0==47{
+              mode="search"
+              status="type to search, enter done"
+            }
+            ?b0==97{
+              draft=blank()
+              ?fold>0{draft=list_set(draft,5,get(folders,fold))}
+              field=0
+              caret=0
+              edit_at=0-1
+              reveal=0
+              mode="edit"
+              status="tab next field   enter save   esc cancel"
+            }
+            ?b0==112{
+              secret=""
+              first=""
+              mode="rekey"
+              status="new master password"
+            }
+            ?b0==118{
+              items=[]
+              pw=""
+              mode="vaults"
+              vaults=vault_names()
+              status="locked"
+            }
+            ?b0==120{
+              secret=verify.below(home(),"export-vault")
+              mode="export"
+              status="enter writes the encrypted vault"
+            }
+            ?b0==107{
+              mode="restore"
+              status=""
+            }
+            ?b0==121{
+              secret=sync_dir()
+              mode="sync"
+              status="folder for the encrypted vault"
+            }
+            ?b0==91{
+              ?fold>0{fold=fold-1}
+            }
+            ?b0==93{
+              ?fold+1<len(folders){fold=fold+1}
+            }
+            ?enter(b0)==true{
+              ?len(ids)>0{
+                mode="view"
+                reveal=0
+                status=""
+              }
+            }
+            ?b0==27{
+              ?b1==91{
+                ?b2==65{?sel>0{sel=sel-1}}
+                ?b2==66{?sel+1<len(ids){sel=sel+1}}
+              }
+            }
+          }
+        }
+        ?was=="search"{
+          ?mode=="search"{
+            ?enter(b0)==true{
+              mode="list"
+              status=""
+            }
+            ?esc(b0,b1)==true{
+              q=""
+              mode="list"
+              status=""
+            }
+            ?bs(b0)==true{
+              ?str_len(q)>0{q=str_slice(q,0,str_len(q)-1)}
+            }
+            ?typed(b0)==true{q=str_concat(q,glyph)}
+          }
+        }
+        ?was=="view"{
+          ?mode=="view"{
+            ?esc(b0,b1)==true{
+              mode="list"
+              reveal=0
+              status=""
+            }
+            ?b0==114{
+              ?reveal==0{reveal=1}:{reveal=0}
+            }
+            ?b0==99{
+              copied:=copy_text(text(get(items,get(ids,sel)),"pass"))
+              clip=text(get(items,get(ids,sel)),"pass")
+              clip_at=now_ms()
+              status="password copied"
+              ?copied==false{status="could not copy"}
+            }
+            ?b0==117{
+              copied_u:=copy_text(text(get(items,get(ids,sel)),"user"))
+              clip=text(get(items,get(ids,sel)),"user")
+              clip_at=now_ms()
+              status="user copied"
+              ?copied_u==false{status="could not copy"}
+            }
+            ?b0==119{
+              copied_w:=copy_text(text(get(items,get(ids,sel)),"url"))
+              clip=text(get(items,get(ids,sel)),"url")
+              clip_at=now_ms()
+              status="url copied"
+              ?copied_w==false{status="could not copy"}
+            }
+            ?b0==116{
+              code:=totp_at(text(get(items,get(ids,sel)),"totp"),sys.now())
+              ?str_len(code)==0{status="no authenticator secret"}
+              ?str_len(code)>0{
+                copied_t:=copy_text(code)
+                clip=code
+                clip_at=now_ms()
+                status="authenticator code copied"
+                ?copied_t==false{status="could not copy"}
+              }
+            }
+            ?b0==101{
+              d:=get(items,get(ids,sel))
+              draft=[text(d,"name"),text(d,"user"),text(d,"pass"),text(d,"url"),text(d,"note"),text(d,"folder"),text(d,"totp"),flat(text(d,"urls")),flat(text(d,"extra"))]
+              field=0
+              caret=str_len(get(draft,0))
+              edit_at=get(ids,sel)
+              reveal=0
+              mode="edit"
+              status="tab next field   enter save   esc cancel"
+            }
+            ?b0==100{
+              mode="delete"
+              status=""
+            }
+            ?b0==102{
+              secret=""
+              mode="attach"
+              status="path of the file to attach"
+            }
+            ?b0==111{
+              secret=verify.below(home(),"out")
+              mode="extract"
+              status="folder for the attachment files"
+            }
+          }
+        }
+        ?was=="delete"{
+          ?mode=="delete"{
+            ?b0==121{
+              ?len(ids)>0{
+                keep:=[]
+                i:=0
+                drop:=get(ids,sel)
+                @i<len(items){
+                  ?i!=drop{keep=push(keep,get(items,i))}
+                  i=i+1
+                }
+                items=keep
+                saved_del:=save_at(path,items,pw)
+                mode="list"
+                status="deleted"
+                ?saved_del==false{status="could not save the vault"}
+              }
+            }
+            ?b0==110{
+              mode="view"
+              status=""
+            }
+            ?esc(b0,b1)==true{
+              mode="view"
+              status=""
+            }
+          }
+        }
+        ?was=="edit"{
+          ?mode=="edit"{
+            ?esc(b0,b1)==true{
+              mode="list"
+              status=""
+            }
+            ?b0==9{
+              field=field+1
+              ?field>8{field=0}
+              caret=str_len(get(draft,field))
+            }
+            ?b0==18{
+              ?reveal==0{reveal=1}:{reveal=0}
+            }
+            ?b0==7{
+              mode="gen"
+              status="generator"
+            }
+            ?enter(b0)==true{
+              ?str_len(get(draft,0))==0{status="name is required"}
+              ?str_len(get(draft,0))>0{
+                one:=item_full(get(draft,0),get(draft,1),get(draft,2),get(draft,3),get(draft,4),get(draft,5),get(draft,6),"login",unflat(get(draft,7)),unflat(get(draft,8)),"","")
+                ?edit_at>=0{
+                  old:=get(items,edit_at)
+                  one=item_full(get(draft,0),get(draft,1),get(draft,2),get(draft,3),get(draft,4),get(draft,5),get(draft,6),text(old,"kind"),unflat(get(draft,7)),unflat(get(draft,8)),text(old,"hist"),text(old,"attach"))
+                }
+                ?edit_at<0{items=push(items,one)}
+                ?edit_at>=0{items=list_set(items,edit_at,one)}
+                saved_ed:=save_at(path,items,pw)
+                mode="list"
+                status="saved"
+                ?saved_ed==false{status="could not save the vault"}
+              }
+            }
+            ?b0==27{
+              ?b1==91{
+                ?b2==68{
+                  ?caret>0{caret=prev_at(get(draft,field),caret)}
+                }
+                ?b2==67{
+                  ?caret<str_len(get(draft,field)){caret=next_at(get(draft,field),caret)}
+                }
+                ?b2==65{
+                  field=field-1
+                  ?field<0{field=8}
+                  caret=str_len(get(draft,field))
+                }
+                ?b2==66{
+                  field=field+1
+                  ?field>8{field=0}
+                  caret=str_len(get(draft,field))
+                }
+              }
+            }
+            ?bs(b0)==true{
+              cur:=get(draft,field)
+              ?caret>0{
+                back:=prev_at(cur,caret)
+                draft=list_set(draft,field,str_concat(str_slice(cur,0,back),str_slice(cur,caret,str_len(cur))))
+                caret=back
+              }
+            }
+            ?typed(b0)==true{
+              draft=list_set(draft,field,ins(get(draft,field),caret,glyph))
+              caret=caret+str_len(glyph)
+            }
+          }
+        }
+        ?was=="gen"{
+          ?mode=="gen"{
+            ?esc(b0,b1)==true{mode="edit"}
+            ?b0==115{
+              ?gen_sym==0{gen_sym=1}:{gen_sym=0}
+            }
+            ?enter(b0)==true{
+              draft=list_set(draft,2,gen_pass(gen_len,gen_sym))
+              mode="edit"
+              field=2
+              caret=str_len(get(draft,2))
+              status="generated a password"
+            }
+            ?b0==27{
+              ?b1==91{
+                ?b2==68{
+                  gen_len=gen_len-1
+                  ?gen_len<8{gen_len=8}
+                }
+                ?b2==67{
+                  gen_len=gen_len+1
+                  ?gen_len>64{gen_len=64}
+                }
+              }
+            }
+          }
+        }
+        ?was=="rekey"{
+          ?mode=="rekey"{
+            ?esc(b0,b1)==true{
+              secret=""
+              mode="list"
+              status=""
+            }
+            ?enter(b0)==true{
+              ?str_len(secret)<8{
+                status="use at least 8 characters"
+                secret=""
+              }
+              ?str_len(secret)>=8{
+                first=secret
+                secret=""
+                mode="rekey2"
+                status=""
+              }
+            }
+            ?bs(b0)==true{
+              ?str_len(secret)>0{secret=str_slice(secret,0,prev_at(secret,str_len(secret)))}
+            }
+            ?typed(b0)==true{secret=str_concat(secret,glyph)}
+          }
+        }
+        ?was=="rekey2"{
+          ?mode=="rekey2"{
+            ?esc(b0,b1)==true{
+              secret=""
+              first=""
+              mode="list"
+              status=""
+            }
+            ?enter(b0)==true{
+              ?secret==first{
+                pw=secret
+                saved_rk:=save_at(path,items,pw)
+                secret=""
+                first=""
+                mode="list"
+                status="master password changed"
+                ?saved_rk==false{status="could not save the vault"}
+              }
+              ?secret!=first{
+                secret=""
+                first=""
+                mode="rekey"
+                status="passwords did not match"
+              }
+            }
+            ?bs(b0)==true{
+              ?str_len(secret)>0{secret=str_slice(secret,0,prev_at(secret,str_len(secret)))}
+            }
+            ?typed(b0)==true{secret=str_concat(secret,glyph)}
+          }
+        }
+        ?was=="export"{
+          ?mode=="export"{
+            ?esc(b0,b1)==true{
+              secret=""
+              mode="list"
+              status=""
+            }
+            ?bs(b0)==true{
+              ?str_len(secret)>0{secret=str_slice(secret,0,prev_at(secret,str_len(secret)))}
+            }
+            ?typed(b0)==true{secret=str_concat(secret,glyph)}
+            ?enter(b0)==true{
+              ?str_len(secret)==0{status="path is required"}
+              ?str_len(secret)>0{
+                copied:=sys.copy_file(path,as_path(secret))
+                ?copied==true{
+                  chx:=c("chmod",[as_path(secret),384])
+                  mode="list"
+                  status="exported"
+                  secret=""
+                }
+                ?copied==false{status="could not export"}
+              }
+            }
+          }
+        }
+        ?was=="sync"{
+          ?mode=="sync"{
+            ?esc(b0,b1)==true{
+              secret=""
+              mode="list"
+              status=""
+            }
+            ?bs(b0)==true{
+              ?str_len(secret)>0{secret=str_slice(secret,0,prev_at(secret,str_len(secret)))}
+            }
+            ?typed(b0)==true{secret=str_concat(secret,glyph)}
+            ?enter(b0)==true{
+              wr:=write_file(sync_file(),secret)
+              pushed:=sync_push(path)
+              mode="list"
+              status="sync folder saved"
+              ?pushed==false{status="could not write the sync folder"}
+              secret=""
+            }
+          }
+        }
+        ?was=="restore"{
+          ?mode=="restore"{
+            ?b0==121{
+              bak:=sys.beside(path,".bak")
+              ?file_exists(bak)==false{
+                mode="unlock"
+                status="no backup"
+                ?str_len(pw)>0{mode="list"}
+              }
+              ?file_exists(bak)==true{
+                copied_b:=sys.copy_file(bak,path)
+                ?str_len(pw)==0{
+                  mode="unlock"
+                  status="backup restored"
+                }
+                ?str_len(pw)>0{
+                  ?unlock_at(path,pw)==true{
+                    items=load_at(path,pw)
+                    items=merge_sync(path,items,pw)
+                    kept_b:=save_at(path,items,pw)
+                    mode="list"
+                    status="backup restored"
+                    ?kept_b==false{status="backup restored, but the vault did not save"}
+                  }
+                  ?unlock_at(path,pw)==false{
+                    mode="list"
+                    status="backup did not open with this password"
+                  }
+                }
+              }
+            }
+            ?b0==110{
+              mode="list"
+              ?str_len(pw)==0{mode="unlock"}
+              status=""
+            }
+            ?esc(b0,b1)==true{
+              mode="list"
+              ?str_len(pw)==0{mode="unlock"}
+              status=""
+            }
+          }
+        }
+        ?was=="extract"{
+          ?mode=="extract"{
+            ?esc(b0,b1)==true{
+              secret=""
+              mode="view"
+              status=""
+            }
+            ?bs(b0)==true{
+              ?str_len(secret)>0{secret=str_slice(secret,0,prev_at(secret,str_len(secret)))}
+            }
+            ?typed(b0)==true{secret=str_concat(secret,glyph)}
+            ?enter(b0)==true{
+              ?len(ids)>0{
+                wrote_n:=extract_to(get(items,get(ids,sel)),as_path(secret))
+                mode="view"
+                status=str_concat("saved ",str_concat(str_int(wrote_n)," files"))
+                ?wrote_n==0{status="no attachment content to save"}
+                secret=""
+              }
+            }
+          }
+        }
+        ?was=="attach"{
+          ?mode=="attach"{
+            ?esc(b0,b1)==true{
+              secret=""
+              mode="view"
+              status=""
+            }
+            ?bs(b0)==true{
+              ?str_len(secret)>0{secret=str_slice(secret,0,prev_at(secret,str_len(secret)))}
+            }
+            ?typed(b0)==true{secret=str_concat(secret,glyph)}
+            ?enter(b0)==true{
+              ?file_exists(as_path(secret))==false{status="file not found"}
+              ?file_exists(as_path(secret))==true{
+                rawf:=read_file(as_path(secret))
+                packed:=hash.text64(rawf)
+                old:=get(items,get(ids,sel))
+                add:=str_join(["[{\"name\":",jstr(sys.base(secret)),",\"data\":",jstr(packed),"}]"],"")
+                prev_a:=text(old,"attach")
+                ?str_len(prev_a)>2{
+                  add=str_concat(str_slice(prev_a,0,str_len(prev_a)-1),str_concat(",",str_slice(add,1,str_len(add))))
+                }
+                one:=item_full(text(old,"name"),text(old,"user"),text(old,"pass"),text(old,"url"),text(old,"note"),text(old,"folder"),text(old,"totp"),text(old,"kind"),text(old,"urls"),text(old,"extra"),text(old,"hist"),add)
+                items=list_set(items,get(ids,sel),one)
+                saved_a:=save_at(path,items,pw)
+                mode="view"
+                status="attached"
+                ?saved_a==false{status="could not save the vault"}
+                secret=""
+              }
+            }
+          }
+        }
+      }
+      }
+    }
+  }
+  ?str_len(clip)>0{cleared5:=clip_clear_if(clip)}
+  ?sock>=0{hung_s:=link.hang_up(sock)}
+  gone_s:=c("unlink",[sock_path()])
+  w2:=sys.put(tui.leave())
+  r1:=tui.restore(saved)
+  tui.drop(prev)
+  r2:=ffi_free(saved)
+  r3:=ffi_free(buf)
+}
