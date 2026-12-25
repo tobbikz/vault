@@ -1,0 +1,26 @@
+{
+  "manifest_version": 2,
+  "name": "Vault",
+  "version": "1.0",
+  "description": "Save and fill logins from the Vault.",
+  "browser_specific_settings": {
+    "gecko": {
+      "id": "vault@tobbikz",
+      "strict_min_version": "109.0"
+    }
+  },
+  "permissions": ["nativeMessaging", "tabs", "<all_urls>"],
+  "background": {
+    "scripts": ["background.js"]
+  },
+  "content_scripts": [
+    {
+      "matches": ["<all_urls>"],
+      "js": ["content.js"],
+      "run_at": "document_idle"
+    }
+  ],
+  "browser_action": {
+    "default_title": "Fill from Vault"
+  }
+}

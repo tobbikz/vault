@@ -1,0 +1,94 @@
+m/host
+i/link
+i/sys
+
+/// Native messaging host. The browser talks to this program.
+/// Vault must already be running. Secrets are not printed.
+
+f/c(n:S,a:L)>I/io,ffi{^ffi_call(ffi_sym(0,n),a)}
+
+f/env_or(a:S,b:S)>S/io{
+  v:=env_get(a)
+  ?str_len(v)>0{^v}
+  ^env_get(b)
+}
+
+f/home()>S/io,fs{
+  d:=env_or("VAULT_HOME","CLAVE_HOME")
+  ?str_len(d)>0{^d}
+  x:=env_get("XDG_DATA_HOME")
+  ?str_len(x)==0{
+    h:=env_get("HOME")
+    ?str_len(h)==0{h="/tmp"}
+    x=str_concat(h,"/.local/share")
+  }
+  neu:=str_concat(x,"/vault")
+  old:=str_concat(x,"/clave")
+  ?file_exists(str_concat(neu,"/vault"))==true{^neu}
+  ?file_exists(str_concat(old,"/vault"))==true{^old}
+  ^neu
+}
+
+f/read_exact(n:I)>I/io{
+  ?n<1{^0}
+  b:=ffi_mem(n+1)
+  got:=0
+  k:=1
+  @got<n{
+    k=c("read",[0,b+got,n-got])
+    ?k<=0{^0}
+    got=got+k
+  }
+  ^b
+}
+
+f/byte(v:I)>I{
+  ?v<0{^v+256}
+  ^v
+}
+
+f/u32(b:I)>I/io{
+  ^byte(ffi_get(b,0,1))+byte(ffi_get(b,1,1))*256+byte(ffi_get(b,2,1))*65536+byte(ffi_get(b,3,1))*16777216
+}
+
+f/write_all(fd:I,b:I,n:I)>B/io{
+  at:=0
+  k:=0
+  @at<n{
+    k=c("write",[fd,b+at,n-at])
+    ?k<=0{^false}
+    at=at+k
+  }
+  ^true
+}
+
+f/reply(s:S)>U/io{
+  n:=str_len(s)
+  head:=ffi_mem(4)
+  r:=ffi_put(head,0,1,n-n/256*256)
+  r=ffi_put(head,1,1,n/256-n/65536*256)
+  r=ffi_put(head,2,1,n/65536-n/16777216*256)
+  r=ffi_put(head,3,1,n/16777216)
+  wrote:=write_all(1,head,4)
+  body:=c("strdup",[s])
+  ?n>0{wrote=write_all(1,body,n)}
+  f:=ffi_free(head)
+  f=ffi_free(body)
+}
+
+f/main()>U/io,fs,ffi{
+  head:=read_exact(4)
+  ?head==0{exit(0)}
+  n:=u32(head)
+  f:=ffi_free(head)
+  ?n<1{reply("{\"ok\":false,\"error\":\"bad request\"}") exit(0)}
+  ?n>1000000{reply("{\"ok\":false,\"error\":\"bad request\"}") exit(0)}
+  body:=read_exact(n)
+  ?body==0{exit(0)}
+  z:=ffi_put(body,n,1,0)
+  req:=ffi_str(body)
+  f=ffi_free(body)
+  ans:=link.ask_at(str_concat(home(),"/sock"),req)
+  ?str_len(ans)==0{ans="{\"ok\":false,\"error\":\"start Vault\"}"}
+  reply(ans)
+}
