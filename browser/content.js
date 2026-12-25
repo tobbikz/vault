@@ -54,13 +54,13 @@ document.addEventListener("submit", async (event) => {
 
 browser.runtime.onMessage.addListener(async (message) => {
   if (!message || message.op !== "fill-page") return;
-  const answer = await ask({ op: "fill", url: location.href });
+  const answer = await ask({ op: "fill", url: location.href, user: message.user || "" });
   if (!answer || !answer.ok) {
-    window.alert(answer && answer.error ? answer.error : "Vault could not fill this page");
-    return;
+    return { ok: false, error: answer && answer.error ? answer.error : "Vault could not fill this page" };
   }
   const pass = passwordField();
   setValue(userField(pass), answer.user);
   setValue(pass, answer.pass);
   setValue(codeField(), answer.totp);
+  return { ok: true };
 });

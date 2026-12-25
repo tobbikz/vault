@@ -92,7 +92,7 @@ LYN_ROOT=/datos/Proyectos/lyn /datos/Proyectos/lyn/target/debug/lyn --aot /datos
 LYN_ROOT=/datos/Proyectos/lyn /datos/Proyectos/lyn/target/debug/lyn /datos/Proyectos/clave/install.lyn
 ```
 
-Then load `/datos/Proyectos/clave/browser` once from the browser add-on page. Vault must be open and unlocked. The toolbar button fills the matching login. Submitting a login form asks before saving it in Vault. The bridge listens only on a user socket under the Vault folder.
+Then load `/datos/Proyectos/clave/browser` once from the browser add-on page. Vault must be open and unlocked. The toolbar opens a popup with the logins for the current site. The popup shows the name and user, and it does not show the password. Choosing a login fills the page. Submitting a login form asks before saving it in Vault. The bridge listens only on a user socket under the Vault folder. `install.lyn` writes `vault.json` and removes the old `clave.json` host manifest.
 
 Firefox is not installed on this machine. The installed browser is Zen, which uses the same native-messaging layout.
 

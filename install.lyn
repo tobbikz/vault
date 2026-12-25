@@ -12,6 +12,10 @@ f/manifest(host:S)>S{
 f/put_one(dir:S,body:S)>U/io,fs{
   mk:=sys.mkdirs(dir)
   wr:=write_file(str_concat(dir,"/vault.json"),body)
+  old:=str_concat(dir,"/clave.json")
+  ?file_exists(old)==true{
+    gone:=sys.unlink(old)
+  }
 }
 
 f/main()>U/io,fs{

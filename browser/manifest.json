@@ -21,6 +21,7 @@
     }
   ],
   "browser_action": {
-    "default_title": "Fill from Vault"
+    "default_title": "Vault",
+    "default_popup": "popup.html"
   }
 }

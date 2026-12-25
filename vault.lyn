@@ -1480,8 +1480,35 @@ f/bridge(req:S,items:L[Json],ready:B,path:S,pw:S)>L/io,fs{
     ^["{\"ok\":true,\"unlocked\":true}",items,""]
   }
     ?ready==false{^["{\"ok\":false,\"error\":\"unlock Vault\"}",items,""]}
+  ?op=="matches"{
+    page:=text(d,"url")
+    rows:="["
+    n:=0
+    i:=0
+    @i<len(items){
+      ?url_hit(get(items,i),page)==true{
+        ?n>0{rows=str_concat(rows,",")}
+        rows=str_concat(rows,str_join(["{\"name\":",jstr(text(get(items,i),"name")),",\"user\":",jstr(text(get(items,i),"user")),"}"],""))
+        n=n+1
+      }
+      i=i+1
+    }
+    rows=str_concat(rows,"]")
+    ^[str_concat("{\"ok\":true,\"items\":",str_concat(rows,"}")),items,""]
+  }
   ?op=="fill"{
     at:=find_url(items,text(d,"url"))
+    want:=text(d,"user")
+    ?str_len(want)>0{
+      at=0-1
+      i:=0
+      @i<len(items){
+        ?url_hit(get(items,i),text(d,"url"))==true{
+          ?text(get(items,i),"user")==want{at=i}
+        }
+        i=i+1
+      }
+    }
     ?at<0{^["{\"ok\":false,\"error\":\"no entry for this site\"}",items,""]}
     one:=get(items,at)
     code:=totp_at(text(one,"totp"),sys.now())
